@@ -1,0 +1,6 @@
+{
+  "name": "GitVault",
+  "description": "Minimal secure file and PDF vault with optional client-side AES-256-GCM encryption and automatic GitHub repository storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
