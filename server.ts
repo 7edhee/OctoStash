@@ -617,6 +617,11 @@ async function startServer(): Promise<void> {
     res.send(xml);
   });
 
+  app.get('/googleb82a8709cc5047f6.html', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send('google-site-verification: googleb82a8709cc5047f6.html');
+  });
+
   app.get('/api/status', (_req, res) => {
     const defaultRepo = detectDefaultRepoTarget();
     const hasEnvPasscode = Boolean(process.env.VAULT_PASSCODE?.trim());
