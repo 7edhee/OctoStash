@@ -25,6 +25,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import {AdSlot} from './components/AdSlot';
 import {ConnectPanel} from './components/ConnectPanel';
 import {FilePreviewModal} from './components/FilePreviewModal';
 import {FaqPage} from '../faq';
@@ -108,6 +109,7 @@ export default function App() {
   const [encryptionEnabled, setEncryptionEnabled] = useState(false);
   const [vaultPassphrase, setVaultPassphrase] = useState('');
   const [copiedPassphrase, setCopiedPassphrase] = useState(false);
+  const [copiedEmail, setCopiedEmail] = useState(false);
 
   // Drag & drop + upload queue
   const [isWindowDragging, setIsWindowDragging] = useState(false);
@@ -1015,70 +1017,99 @@ export default function App() {
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-8 sm:py-10">
         {currentRoute === '/howitworks' ? (
-          <HowItWorksPage
-            onBack={() => navigateTo('/')}
-            backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
-          />
+          <div className="space-y-10">
+            <HowItWorksPage
+              onBack={() => navigateTo('/')}
+              backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
+            />
+            <AdSlot
+              slotId={import.meta.env.VITE_ADSENSE_SLOT_INFO as string | undefined}
+              slotEnvName="VITE_ADSENSE_SLOT_INFO"
+              label="Google AdSense · How It Works Banner"
+            />
+          </div>
         ) : currentRoute === '/faq' ? (
-          <FaqPage
-            onBack={() => navigateTo('/')}
-            backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
-          />
+          <div className="space-y-10">
+            <FaqPage
+              onBack={() => navigateTo('/')}
+              backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
+            />
+            <AdSlot
+              slotId={import.meta.env.VITE_ADSENSE_SLOT_INFO as string | undefined}
+              slotEnvName="VITE_ADSENSE_SLOT_INFO"
+              label="Google AdSense · FAQ Banner"
+            />
+          </div>
         ) : currentRoute === '/privacypolicy' ? (
-          <PrivacyPolicyPage
-            onBack={() => navigateTo('/')}
-            backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
-          />
+          <div className="space-y-10">
+            <PrivacyPolicyPage
+              onBack={() => navigateTo('/')}
+              backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
+            />
+            <AdSlot
+              slotId={import.meta.env.VITE_ADSENSE_SLOT_INFO as string | undefined}
+              slotEnvName="VITE_ADSENSE_SLOT_INFO"
+              label="Google AdSense · Privacy Policy Banner"
+            />
+          </div>
         ) : !sessionToken ? (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start pt-2">
-            <div className="lg:col-span-7 space-y-8">
-              <div className="space-y-4">
-                <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
-                  Minimal secure storage backed by any GitHub repository.
-                </h1>
-                <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
-                  Sign in with your own GitHub repository to upload files up to 25 MB, encrypt them in your browser with AES-256-GCM, and commit automatically into <span className="font-mono text-sm text-zinc-900">storage/</span>.
-                </p>
+          <div className="space-y-10 pt-2">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
+              <div className="lg:col-span-7 space-y-8">
+                <div className="space-y-4">
+                  <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
+                    Minimal secure storage backed by any GitHub repository.
+                  </h1>
+                  <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
+                    Sign in with your own GitHub repository to upload files up to 25 MB, encrypt them in your browser with AES-256-GCM, and commit automatically into <span className="font-mono text-sm text-zinc-900">storage/</span>.
+                  </p>
+                </div>
+
+                <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
+                  <div className="py-5">
+                    <h2 className="text-sm font-semibold text-zinc-950">
+                      01. Connect Any GitHub Repository
+                    </h2>
+                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                      Anyone can sign in with their own repository and Personal Access Token (or GitHub OAuth) to keep their uploaded files isolated inside their own repository.
+                    </p>
+                  </div>
+                  <div id="encryption" className="py-5">
+                    <h2 className="text-sm font-semibold text-zinc-950">
+                      02. Any File Under 25 MB
+                    </h2>
+                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                      Drop PDFs, images, audio, video, archives, or code under 25 MB to commit them automatically into <span className="font-mono text-xs text-zinc-800">storage/</span> with inline preview and file renaming.
+                    </p>
+                  </div>
+                  <div className="py-5">
+                    <h2 className="text-sm font-semibold text-zinc-950">
+                      03. Client-Side AES-256-GCM Encryption
+                    </h2>
+                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                      Optionally encrypt files in your browser before upload as <span className="font-mono text-xs text-zinc-800">.octostash</span> archives so neither the server nor GitHub sees plaintext bytes.
+                    </p>
+                  </div>
+                </div>
               </div>
 
-              <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
-                <div className="py-5">
-                  <h2 className="text-sm font-semibold text-zinc-950">
-                    01. Connect Any GitHub Repository
-                  </h2>
-                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Anyone can sign in with their own repository and Personal Access Token (or GitHub OAuth) to keep their uploaded files isolated inside their own repository.
-                  </p>
-                </div>
-                <div id="encryption" className="py-5">
-                  <h2 className="text-sm font-semibold text-zinc-950">
-                    02. Any File Under 25 MB
-                  </h2>
-                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Drop PDFs, images, audio, video, archives, or code under 25 MB to commit them automatically into <span className="font-mono text-xs text-zinc-800">storage/</span> with inline preview and file renaming.
-                  </p>
-                </div>
-                <div className="py-5">
-                  <h2 className="text-sm font-semibold text-zinc-950">
-                    03. Client-Side AES-256-GCM Encryption
-                  </h2>
-                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Optionally encrypt files in your browser before upload as <span className="font-mono text-xs text-zinc-800">.octostash</span> archives so neither the server nor GitHub sees plaintext bytes.
-                  </p>
-                </div>
+              <div ref={loginSectionRef} className="lg:col-span-5">
+                <ConnectPanel
+                  status={vaultStatus}
+                  isSubmitting={isConnecting}
+                  error={authError}
+                  onRepoLogin={handleRepoLogin}
+                  onOAuthLogin={handleOAuthLogin}
+                  onLocalUnlock={handleLocalUnlock}
+                />
               </div>
             </div>
 
-            <div ref={loginSectionRef} className="lg:col-span-5">
-              <ConnectPanel
-                status={vaultStatus}
-                isSubmitting={isConnecting}
-                error={authError}
-                onRepoLogin={handleRepoLogin}
-                onOAuthLogin={handleOAuthLogin}
-                onLocalUnlock={handleLocalUnlock}
-              />
-            </div>
+            <AdSlot
+              slotId={import.meta.env.VITE_ADSENSE_SLOT_LANDING as string | undefined}
+              slotEnvName="VITE_ADSENSE_SLOT_LANDING"
+              label="Google AdSense · Landing Display Banner"
+            />
           </div>
         ) : (
           <div className="space-y-6">
@@ -2074,57 +2105,105 @@ export default function App() {
                 </div>
               </section>
             )}
+
+            <AdSlot
+              slotId={import.meta.env.VITE_ADSENSE_SLOT_WORKSPACE as string | undefined}
+              slotEnvName="VITE_ADSENSE_SLOT_WORKSPACE"
+              label="Google AdSense · Workspace Footer Banner"
+              className="pt-2"
+            />
           </div>
         )}
       </main>
 
       <footer className="border-t border-zinc-200 bg-white">
-        <div className="max-w-6xl mx-auto px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500">
-          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+        <div className="max-w-6xl mx-auto px-6 py-10 space-y-8">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-8">
+            <div className="md:col-span-6 space-y-2.5">
+              <h2 className="text-xs font-semibold text-zinc-950">About Us</h2>
+              <p className="text-xs text-zinc-600 leading-relaxed max-w-md">
+                OctoStash is a minimal, privacy-focused file storage app built by{' '}
+                <span className="font-medium text-zinc-900">7edhee</span>. It turns any GitHub
+                repository into isolated cloud storage for files up to 25 MB, with optional
+                in-browser AES-256-GCM encryption and zero persistent tracking.
+              </p>
+            </div>
+
+            <div className="md:col-span-3 space-y-2.5">
+              <h2 className="text-xs font-semibold text-zinc-950">Contact</h2>
+              <div className="space-y-1.5 text-xs text-zinc-600">
+                <div className="flex items-center gap-2">
+                  <a
+                    href="mailto:7e.adithyan@gmail.com"
+                    className="font-mono text-zinc-800 hover:text-zinc-950 underline underline-offset-2"
+                  >
+                    7e.adithyan@gmail.com
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText('7e.adithyan@gmail.com').catch(() => undefined);
+                      setCopiedEmail(true);
+                      setTimeout(() => setCopiedEmail(false), 1800);
+                    }}
+                    className="text-zinc-500 hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {copiedEmail ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <p className="text-zinc-500">Maintained by 7edhee</p>
+              </div>
+            </div>
+
+            <div className="md:col-span-3 space-y-2.5">
+              <h2 className="text-xs font-semibold text-zinc-950">Pages</h2>
+              <nav aria-label="Footer" className="flex flex-col items-start gap-2 text-xs text-zinc-600">
+                <a
+                  href="/howitworks"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateTo('/howitworks');
+                  }}
+                  className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
+                    currentRoute === '/howitworks' ? 'text-zinc-950 font-medium' : ''
+                  }`}
+                >
+                  How It Works
+                </a>
+                <a
+                  href="/faq"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateTo('/faq');
+                  }}
+                  className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
+                    currentRoute === '/faq' ? 'text-zinc-950 font-medium' : ''
+                  }`}
+                >
+                  FAQ
+                </a>
+                <a
+                  href="/privacypolicy"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateTo('/privacypolicy');
+                  }}
+                  className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
+                    currentRoute === '/privacypolicy' ? 'text-zinc-950 font-medium' : ''
+                  }`}
+                >
+                  Privacy Policy
+                </a>
+              </nav>
+            </div>
+          </div>
+
+          <div className="pt-6 border-t border-zinc-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-zinc-500">
             <span>OctoStash — GitHub repository file storage</span>
-            <span aria-hidden="true">·</span>
             <span>
               Made by <span className="font-medium text-zinc-700">7edhee</span>
             </span>
           </div>
-          <nav aria-label="Footer" className="flex items-center gap-6">
-            <a
-              href="/howitworks"
-              onClick={(e) => {
-                e.preventDefault();
-                navigateTo('/howitworks');
-              }}
-              className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
-                currentRoute === '/howitworks' ? 'text-zinc-950 font-medium' : ''
-              }`}
-            >
-              How It Works
-            </a>
-            <a
-              href="/faq"
-              onClick={(e) => {
-                e.preventDefault();
-                navigateTo('/faq');
-              }}
-              className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
-                currentRoute === '/faq' ? 'text-zinc-950 font-medium' : ''
-              }`}
-            >
-              FAQ
-            </a>
-            <a
-              href="/privacypolicy"
-              onClick={(e) => {
-                e.preventDefault();
-                navigateTo('/privacypolicy');
-              }}
-              className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
-                currentRoute === '/privacypolicy' ? 'text-zinc-950 font-medium' : ''
-              }`}
-            >
-              Privacy Policy
-            </a>
-          </nav>
         </div>
       </footer>
 

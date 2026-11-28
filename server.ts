@@ -565,6 +565,17 @@ async function startServer(): Promise<void> {
     res.json({ok: true});
   });
 
+  app.get('/ads.txt', (_req, res) => {
+    const rawClient = process.env.VITE_ADSENSE_CLIENT_ID?.trim() || '';
+    const match = /^ca-pub-(\d{10,20})$/.exec(rawClient);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    if (match) {
+      res.send(`google.com, pub-${match[1]}, DIRECT, f08c47fec0942fa0\n`);
+      return;
+    }
+    res.send('# Set VITE_ADSENSE_CLIENT_ID=ca-pub-XXXXXXXXXXXXXXXX in environment secrets to publish your Google AdSense ads.txt record.\n');
+  });
+
   app.get('/api/status', (_req, res) => {
     const defaultRepo = detectDefaultRepoTarget();
     const hasEnvPasscode = Boolean(process.env.VAULT_PASSCODE?.trim());

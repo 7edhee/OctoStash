@@ -62,10 +62,19 @@ export function PrivacyPolicyPage({onBack, backLabel}: PrivacyPolicyPageProps) {
 
         <div className="pt-5 space-y-2">
           <h2 className="text-sm font-semibold text-zinc-950">
-            04. Access Control &amp; Revocation
+            04. Advertising, Access Control &amp; Revocation
           </h2>
           <p className="text-sm text-zinc-600 leading-relaxed max-w-3xl">
-            OctoStash uses no analytics trackers, advertising cookies, or third-party telemetry. You can sign out at any time to purge your server session immediately, delete stored files directly from the workspace, or revoke token and OAuth access from your GitHub account settings.
+            OctoStash uses no internal behavioral trackers. Where Google AdSense is enabled, Google and its partners may use cookies to serve relevant ads based on prior visits to this or other websites; you can manage or opt out of personalized advertising anytime in{' '}
+            <a
+              href="https://adssettings.google.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-zinc-900 underline underline-offset-2 hover:text-zinc-950"
+            >
+              Google Ads Settings
+            </a>
+            . You can also sign out at any time to purge your server session immediately, delete stored files directly from the workspace, or revoke token and OAuth access from your GitHub account settings.
           </p>
         </div>
       </div>
