@@ -6,9 +6,6 @@ import type {VaultFile} from '../types/vault';
 interface FilePreviewModalProps {
   file: VaultFile | null;
   sessionToken: string;
-  owner: string;
-  repo: string;
-  branch: string;
   vaultPassphrase: string;
   onUnlockPassphrase: (passphrase: string) => void;
   onClose: () => void;
@@ -17,9 +14,6 @@ interface FilePreviewModalProps {
 export function FilePreviewModal({
   file,
   sessionToken,
-  owner,
-  repo,
-  branch,
   vaultPassphrase,
   onUnlockPassphrase,
   onClose,
@@ -94,19 +88,12 @@ export function FilePreviewModal({
       setTextContent(null);
 
       try {
-        const params = new URLSearchParams({
-          owner,
-          repo,
-          branch,
-          path: file.path,
-        });
+        const params = new URLSearchParams({path: file.path});
         const res = await fetch(`/api/files/raw?${params.toString()}`, {
-          headers: {
-            Authorization: `Bearer ${sessionToken}`,
-          },
+          headers: {Authorization: `Bearer ${sessionToken}`},
         });
         if (!res.ok) {
-          throw new Error('Could not retrieve file from GitHub.');
+          throw new Error('Could not retrieve file from storage.');
         }
         const buffer = await res.arrayBuffer();
         if (!active) return;
@@ -144,7 +131,7 @@ export function FilePreviewModal({
       active = false;
       cleanupUrl();
     };
-  }, [file, sessionToken, owner, repo, branch, vaultPassphrase]);
+  }, [file, sessionToken, vaultPassphrase]);
 
   useEffect(() => {
     if (!file) return;
@@ -238,9 +225,9 @@ export function FilePreviewModal({
             <div className="flex items-center gap-2 text-xs text-zinc-500 mt-0.5 font-mono tabular-nums">
               <span>{formatBytes(decryptedSize ?? file.size)}</span>
               <span aria-hidden="true">·</span>
-              <span>{file.isEncrypted ? 'AES-256-GCM decrypted in browser' : 'GitHub stored file'}</span>
+              <span>{file.isEncrypted ? 'AES-256-GCM decrypted in browser' : 'Stored in repository'}</span>
               <span aria-hidden="true">·</span>
-              <span className="truncate">{file.path}</span>
+              <span className="truncate">{file.repoPath}</span>
             </div>
           </div>
 
@@ -255,15 +242,17 @@ export function FilePreviewModal({
                 Download
               </button>
             )}
-            <a
-              href={file.htmlUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="h-9 px-3 rounded-lg border border-zinc-200 text-zinc-700 text-xs font-medium hover:bg-zinc-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              GitHub
-              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-            </a>
+            {file.htmlUrl && (
+              <a
+                href={file.htmlUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="h-9 px-3 rounded-lg border border-zinc-200 text-zinc-700 text-xs font-medium hover:bg-zinc-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                GitHub
+                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+              </a>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -278,7 +267,7 @@ export function FilePreviewModal({
         <div className="flex-1 bg-zinc-100 overflow-auto flex items-center justify-center p-4">
           {loading && (
             <div className="text-sm text-zinc-600">
-              {file.isEncrypted ? 'Fetching and decrypting file...' : 'Loading file from GitHub...'}
+              {file.isEncrypted ? 'Fetching and decrypting file...' : 'Loading file...'}
             </div>
           )}
 
@@ -289,10 +278,10 @@ export function FilePreviewModal({
             >
               <div className="flex items-center gap-2.5 text-zinc-950">
                 <Lock className="w-4 h-4 text-zinc-500" aria-hidden="true" />
-                <h4 className="text-sm font-semibold">Enter Vault Passphrase</h4>
+                <h4 className="text-sm font-semibold">Enter Encryption Passphrase</h4>
               </div>
               <p className="text-xs text-zinc-500 leading-relaxed">
-                This file is encrypted with AES-256-GCM. Enter the passphrase used during upload to decrypt it locally in your browser.
+                This file is encrypted with AES-256-GCM. Enter the encryption passphrase used during upload to decrypt it locally.
               </p>
               {error && (
                 <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
@@ -303,7 +292,7 @@ export function FilePreviewModal({
                 type="password"
                 value={promptPassphrase}
                 onChange={(e) => setPromptPassphrase(e.target.value)}
-                placeholder="Vault passphrase"
+                placeholder="Encryption passphrase"
                 autoFocus
                 required
                 className="w-full h-10 px-3 rounded-lg border border-zinc-200 text-sm focus:outline-none focus:border-zinc-900"

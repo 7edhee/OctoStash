@@ -16,7 +16,20 @@ const PORT = 3000;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const EXCHANGE_TTL_MS = 60 * 1000; // 60 seconds
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB (GitHub Contents API limit)
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
+
+const STORAGE_DIR = path.resolve(__dirname, 'storage');
+const AUTH_STATE_FILE = path.resolve(__dirname, '.vault-auth.json');
+
+interface RepoTarget {
+  owner: string;
+  name: string;
+  fullName: string;
+  branch: string;
+  private?: boolean;
+  htmlUrl: string;
+  source: 'env' | 'git' | 'session';
+}
 
 interface GitHubUser {
   login: string;
@@ -25,28 +38,17 @@ interface GitHubUser {
   htmlUrl: string;
 }
 
-interface RepoInfo {
-  id: number;
-  name: string;
-  fullName: string;
-  owner: string;
-  private: boolean;
-  defaultBranch: string;
-  updatedAt: string;
-  htmlUrl: string;
-}
-
 interface SessionRecord {
-  githubToken: string;
-  user: GitHubUser;
   createdAt: number;
   expiresAt: number;
-  authMethod: 'oauth' | 'pat' | 'env';
-  lockedRepo: RepoInfo | null;
+  githubToken: string | null;
+  githubUser: GitHubUser | null;
+  repo: RepoTarget | null;
 }
 
 interface PendingExchange {
-  sessionToken: string;
+  githubToken: string;
+  githubUser: GitHubUser;
   expiresAt: number;
 }
 
@@ -55,14 +57,19 @@ interface AuthenticatedRequest extends Request {
   sessionToken?: string;
 }
 
+interface StoredAuthFile {
+  salt: string;
+  hash: string;
+  createdAt: string;
+}
+
 const sessions = new Map<string, SessionRecord>();
 const oauthStates = new Map<string, number>();
 const pendingExchanges = new Map<string, PendingExchange>();
 
-// Server-side scrypt hash for first-run passcode claim when VAULT_PASSCODE env var is unset
-let claimedPasscodeHash: {salt: string; hash: string} | null = null;
+// Ensure local repo storage directory exists
+fs.mkdirSync(STORAGE_DIR, {recursive: true});
 
-// Periodic cleanup of expired in-memory tokens
 setInterval(() => {
   const now = Date.now();
   for (const [key, session] of sessions.entries()) {
@@ -114,7 +121,7 @@ function isValidBranch(value: unknown): value is string {
   );
 }
 
-function isValidRepoPath(value: unknown): value is string {
+function isValidRelativeStoragePath(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 500) {
     return false;
   }
@@ -122,13 +129,31 @@ function isValidRepoPath(value: unknown): value is string {
     return false;
   }
   const segments = value.split('/');
-  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..' && !seg.startsWith('.'));
+}
+
+function resolveInsideStorage(relPath: string): string {
+  if (!isValidRelativeStoragePath(relPath)) {
+    throw new Error('Invalid storage path');
+  }
+  const resolved = path.resolve(STORAGE_DIR, relPath);
+  if (!resolved.startsWith(STORAGE_DIR + path.sep)) {
+    throw new Error('Path traversal blocked');
+  }
+  return resolved;
 }
 
 function parseRepoIdentifier(raw: unknown): {owner: string; repo: string} | null {
   if (typeof raw !== 'string') return null;
   let trimmed = raw.trim();
   if (!trimmed) return null;
+
+  // Support SSH remote like git@github.com:owner/repo.git
+  const sshMatch = /^git@github\.com:([^/]+)\/(.+?)(?:\.git)?$/i.exec(trimmed);
+  if (sshMatch) {
+    const [, owner, repo] = sshMatch;
+    return isValidSlug(owner) && isValidSlug(repo) ? {owner, repo} : null;
+  }
 
   if (/^https?:\/\//i.test(trimmed)) {
     try {
@@ -151,34 +176,73 @@ function parseRepoIdentifier(raw: unknown): {owner: string; repo: string} | null
   return {owner, repo};
 }
 
-function getEnvVaultConfig(): {
-  configured: boolean;
-  githubToken: string;
-  owner: string;
-  repo: string;
-  branchOverride: string;
-} {
-  const githubToken = process.env.GITHUB_TOKEN?.trim() || '';
-  const parsed = parseRepoIdentifier(process.env.GITHUB_REPO || '');
-  const branchRaw = process.env.GITHUB_BRANCH?.trim() || '';
-  const branchOverride = isValidBranch(branchRaw) ? branchRaw : '';
+function detectGitRemoteFromDisk(): {owner: string; repo: string; branch: string} | null {
+  try {
+    const gitConfigPath = path.join(__dirname, '.git', 'config');
+    if (!fs.existsSync(gitConfigPath)) return null;
+    const configText = fs.readFileSync(gitConfigPath, 'utf8');
+    const originMatch = /\[remote\s+"origin"\][\s\S]*?url\s*=\s*([^\r\n]+)/i.exec(configText);
+    if (!originMatch) return null;
+    const parsed = parseRepoIdentifier(originMatch[1]);
+    if (!parsed) return null;
 
-  if (githubToken && parsed) {
+    let branch = 'main';
+    const headPath = path.join(__dirname, '.git', 'HEAD');
+    if (fs.existsSync(headPath)) {
+      const headText = fs.readFileSync(headPath, 'utf8').trim();
+      const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headText);
+      if (refMatch && isValidBranch(refMatch[1])) {
+        branch = refMatch[1];
+      }
+    }
+    return {owner: parsed.owner, repo: parsed.repo, branch};
+  } catch {
+    return null;
+  }
+}
+
+function detectDefaultRepoTarget(): RepoTarget | null {
+  const envRepo = parseRepoIdentifier(process.env.GITHUB_REPO || '');
+  const envBranch = process.env.GITHUB_BRANCH?.trim() || '';
+  if (envRepo) {
+    const branch = isValidBranch(envBranch) ? envBranch : 'main';
     return {
-      configured: true,
-      githubToken,
-      owner: parsed.owner,
-      repo: parsed.repo,
-      branchOverride,
+      owner: envRepo.owner,
+      name: envRepo.repo,
+      fullName: `${envRepo.owner}/${envRepo.repo}`,
+      branch,
+      htmlUrl: `https://github.com/${envRepo.owner}/${envRepo.repo}`,
+      source: 'env',
     };
   }
-  return {
-    configured: false,
-    githubToken: '',
-    owner: '',
-    repo: '',
-    branchOverride: '',
-  };
+
+  const gitRemote = detectGitRemoteFromDisk();
+  if (gitRemote) {
+    return {
+      owner: gitRemote.owner,
+      name: gitRemote.repo,
+      fullName: `${gitRemote.owner}/${gitRemote.repo}`,
+      branch: isValidBranch(envBranch) ? envBranch : gitRemote.branch,
+      htmlUrl: `https://github.com/${gitRemote.owner}/${gitRemote.repo}`,
+      source: 'git',
+    };
+  }
+
+  return null;
+}
+
+function readClaimedPasscode(): StoredAuthFile | null {
+  try {
+    if (!fs.existsSync(AUTH_STATE_FILE)) return null;
+    const raw = fs.readFileSync(AUTH_STATE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as StoredAuthFile;
+    if (parsed && typeof parsed.salt === 'string' && typeof parsed.hash === 'string') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function hashPasscode(passcode: string, saltHex?: string): {salt: string; hash: string} {
@@ -187,33 +251,32 @@ function hashPasscode(passcode: string, saltHex?: string): {salt: string; hash: 
   return {salt, hash: derived.toString('hex')};
 }
 
-function verifyPasscodeAgainstEnvOrClaimed(passcode: string): boolean {
+function verifyPasscode(passcode: string): boolean {
   const envPasscode = process.env.VAULT_PASSCODE?.trim();
   if (envPasscode) {
     const a = crypto.createHash('sha256').update(passcode).digest();
     const b = crypto.createHash('sha256').update(envPasscode).digest();
     return crypto.timingSafeEqual(a, b);
   }
-  if (!claimedPasscodeHash) {
-    return false;
-  }
-  const check = hashPasscode(passcode, claimedPasscodeHash.salt);
+  const claimed = readClaimedPasscode();
+  if (!claimed) return false;
+  const check = hashPasscode(passcode, claimed.salt);
   const a = Buffer.from(check.hash, 'hex');
-  const b = Buffer.from(claimedPasscodeHash.hash, 'hex');
+  const b = Buffer.from(claimed.hash, 'hex');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function sanitizeVaultFolder(folder: unknown): string {
+function sanitizeSubfolder(folder: unknown): string {
   if (typeof folder !== 'string' || !folder.trim()) {
-    return 'vault';
+    return '';
   }
   const cleanSegments = folder
     .replace(/\\/g, '/')
     .split('/')
     .map((s) => s.trim())
-    .filter((s) => s.length > 0 && s !== '.' && s !== '..' && /^[a-zA-Z0-9._-]{1,64}$/.test(s));
+    .filter((s) => s.length > 0 && s !== '.' && s !== '..' && /^[a-zA-Z0-9._-]{1,64}$/.test(s) && !s.startsWith('.'));
 
-  return cleanSegments.length > 0 ? cleanSegments.join('/') : 'vault';
+  return cleanSegments.join('/');
 }
 
 function sanitizeFileName(rawName: string): string {
@@ -249,8 +312,7 @@ async function githubFetch(githubToken: string, apiPath: string, init: RequestIn
 async function fetchGitHubUser(githubToken: string): Promise<GitHubUser> {
   const res = await githubFetch(githubToken, '/user');
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`GitHub authentication failed (${res.status}): ${errText}`);
+    throw new Error(`GitHub authentication failed (${res.status})`);
   }
   const data = (await res.json()) as {
     login: string;
@@ -266,61 +328,149 @@ async function fetchGitHubUser(githubToken: string): Promise<GitHubUser> {
   };
 }
 
-async function fetchSingleRepo(
+async function verifyGitHubRepo(
   githubToken: string,
   owner: string,
   repo: string,
   branchOverride?: string,
-): Promise<RepoInfo> {
+  source: 'env' | 'git' | 'session' = 'session',
+): Promise<RepoTarget> {
   const res = await githubFetch(
     githubToken,
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
   );
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as {message?: string};
-    throw new Error(data.message || `Repository ${owner}/${repo} is not accessible with this token.`);
+    throw new Error(data.message || `Cannot access ${owner}/${repo} on GitHub.`);
   }
   const r = (await res.json()) as {
-    id: number;
     name: string;
     full_name: string;
     private: boolean;
     default_branch: string;
-    updated_at: string;
     html_url: string;
     owner: {login: string};
     permissions?: {push?: boolean};
   };
   if (r.permissions?.push === false) {
-    throw new Error(`Token does not have write permission to ${r.full_name}.`);
+    throw new Error(`Token does not have write permission on ${r.full_name}.`);
   }
   return {
-    id: r.id,
+    owner: r.owner.login,
     name: r.name,
     fullName: r.full_name,
-    owner: r.owner.login,
+    branch: branchOverride || r.default_branch || 'main',
     private: r.private,
-    defaultBranch: branchOverride || r.default_branch || 'main',
-    updatedAt: r.updated_at,
     htmlUrl: r.html_url,
+    source,
+  };
+}
+
+async function walkLocalStorage(dir: string, baseRel = ''): Promise<Array<{
+  path: string;
+  size: number;
+  updatedAt: string;
+}>> {
+  if (!fs.existsSync(dir)) return [];
+  const entries = await fs.promises.readdir(dir, {withFileTypes: true});
+  const results: Array<{path: string; size: number; updatedAt: string}> = [];
+
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const rel = baseRel ? `${baseRel}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (!full.startsWith(STORAGE_DIR + path.sep)) continue;
+
+    if (entry.isDirectory()) {
+      const nested = await walkLocalStorage(full, rel);
+      results.push(...nested);
+    } else if (entry.isFile()) {
+      const stat = await fs.promises.stat(full);
+      results.push({
+        path: rel,
+        size: stat.size,
+        updatedAt: stat.mtime.toISOString(),
+      });
+    }
+  }
+  return results;
+}
+
+async function uploadBufferToGitHub(
+  githubToken: string,
+  repo: RepoTarget,
+  relPath: string,
+  buffer: Buffer,
+  overwrite = false,
+): Promise<{
+  sha: string;
+  commitSha: string;
+  commitUrl: string;
+  htmlUrl: string;
+}> {
+  const remotePath = `storage/${relPath}`;
+  let existingSha: string | undefined;
+
+  const checkRes = await githubFetch(
+    githubToken,
+    `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(remotePath)}?ref=${encodeURIComponent(repo.branch)}`,
+  );
+
+  if (checkRes.ok) {
+    const existing = (await checkRes.json()) as {sha?: string};
+    if (overwrite && existing.sha) {
+      existingSha = existing.sha;
+    } else if (existing.sha) {
+      existingSha = existing.sha;
+    }
+  }
+
+  const putRes = await githubFetch(
+    githubToken,
+    `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(remotePath)}`,
+    {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        message: `Store ${path.posix.basename(relPath)} in storage/`,
+        content: buffer.toString('base64'),
+        branch: repo.branch,
+        ...(existingSha ? {sha: existingSha} : {}),
+      }),
+    },
+  );
+
+  const putData = (await putRes.json()) as {
+    content?: {sha: string; html_url: string};
+    commit?: {sha: string; html_url: string};
+    message?: string;
+  };
+
+  if (!putRes.ok || !putData.content) {
+    throw new Error(putData.message || `GitHub upload failed (${putRes.status})`);
+  }
+
+  return {
+    sha: putData.content.sha,
+    commitSha: putData.commit?.sha || '',
+    commitUrl: putData.commit?.html_url || '',
+    htmlUrl: putData.content.html_url,
   };
 }
 
 function createSession(
-  githubToken: string,
-  user: GitHubUser,
-  authMethod: 'oauth' | 'pat' | 'env',
-  lockedRepo: RepoInfo | null = null,
+  githubToken: string | null,
+  githubUser: GitHubUser | null,
+  repo: RepoTarget | null,
 ): string {
   const sessionToken = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
   sessions.set(sessionToken, {
-    githubToken,
-    user,
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
-    authMethod,
-    lockedRepo,
+    githubToken,
+    githubUser,
+    repo,
   });
   return sessionToken;
 }
@@ -378,29 +528,24 @@ async function startServer(): Promise<void> {
     res.json({ok: true});
   });
 
-  app.get('/api/auth/github/status', (_req, res) => {
-    const envVault = getEnvVaultConfig();
+  app.get('/api/status', (_req, res) => {
+    const defaultRepo = detectDefaultRepoTarget();
     const hasEnvPasscode = Boolean(process.env.VAULT_PASSCODE?.trim());
+    const hasClaimed = readClaimedPasscode() !== null;
+    const hasEnvToken = Boolean(process.env.GITHUB_TOKEN?.trim());
+
     res.json({
+      requiresClaim: !hasEnvPasscode && !hasClaimed,
       oauthConfigured: isOAuthConfigured(),
       callbackUrl: getCallbackUrl(),
-      envVault: {
-        configured: envVault.configured,
-        repoFullName: envVault.configured ? `${envVault.owner}/${envVault.repo}` : null,
-        requiresClaim: envVault.configured && !hasEnvPasscode && claimedPasscodeHash === null,
-      },
+      repo: defaultRepo,
+      githubTokenConfigured: hasEnvToken,
     });
   });
 
-  // Claim first-run vault passcode when GITHUB_TOKEN + GITHUB_REPO are configured without VAULT_PASSCODE
   app.post('/api/auth/claim-passcode', async (req, res) => {
-    const envVault = getEnvVaultConfig();
-    if (!envVault.configured) {
-      res.status(400).json({error: 'Dedicated repository secrets are not configured on the server.'});
-      return;
-    }
-    if (process.env.VAULT_PASSCODE?.trim() || claimedPasscodeHash !== null) {
-      res.status(409).json({error: 'Vault passcode has already been set. Use unlock instead.'});
+    if (process.env.VAULT_PASSCODE?.trim() || readClaimedPasscode() !== null) {
+      res.status(409).json({error: 'Vault passcode is already set. Enter your passcode to unlock.'});
       return;
     }
 
@@ -410,64 +555,144 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    try {
-      const [user, repoInfo] = await Promise.all([
-        fetchGitHubUser(envVault.githubToken),
-        fetchSingleRepo(envVault.githubToken, envVault.owner, envVault.repo, envVault.branchOverride),
-      ]);
-      claimedPasscodeHash = hashPasscode(passcode);
-      const sessionToken = createSession(envVault.githubToken, user, 'env', repoInfo);
-      res.json({
-        sessionToken,
-        user,
-        authMethod: 'env',
-        lockedRepo: repoInfo,
-      });
-    } catch (err) {
-      res.status(401).json({
-        error: err instanceof Error ? err.message : 'Could not verify configured GitHub repository.',
-      });
-    }
-  });
+    const hashed = hashPasscode(passcode);
+    const payload: StoredAuthFile = {
+      salt: hashed.salt,
+      hash: hashed.hash,
+      createdAt: new Date().toISOString(),
+    };
 
-  // Unlock env-configured repository vault
-  app.post('/api/auth/unlock', async (req, res) => {
-    const envVault = getEnvVaultConfig();
-    if (!envVault.configured) {
-      res.status(400).json({error: 'Dedicated repository secrets are not configured on the server.'});
+    try {
+      await fs.promises.writeFile(AUTH_STATE_FILE, JSON.stringify(payload, null, 2), {
+        flag: 'wx',
+        mode: 0o600,
+      });
+    } catch {
+      res.status(409).json({error: 'Vault passcode was already claimed.'});
       return;
     }
 
+    const envToken = process.env.GITHUB_TOKEN?.trim() || null;
+    let repo = detectDefaultRepoTarget();
+    let githubUser: GitHubUser | null = null;
+
+    if (envToken && repo) {
+      try {
+        [githubUser, repo] = await Promise.all([
+          fetchGitHubUser(envToken),
+          verifyGitHubRepo(envToken, repo.owner, repo.name, repo.branch, repo.source),
+        ]);
+      } catch {
+        // Keep local repo storage usable even if remote token verification fails
+      }
+    }
+
+    const sessionToken = createSession(envToken, githubUser, repo);
+    res.json({
+      sessionToken,
+      githubConnected: Boolean(envToken && repo),
+      githubUser,
+      repo,
+    });
+  });
+
+  app.post('/api/auth/unlock', async (req, res) => {
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-    if (!passcode || !verifyPasscodeAgainstEnvOrClaimed(passcode)) {
+    if (!passcode || !verifyPasscode(passcode)) {
       res.status(401).json({error: 'Incorrect vault passcode.'});
       return;
     }
 
+    const envToken = process.env.GITHUB_TOKEN?.trim() || null;
+    let repo = detectDefaultRepoTarget();
+    let githubUser: GitHubUser | null = null;
+
+    if (envToken && repo) {
+      try {
+        [githubUser, repo] = await Promise.all([
+          fetchGitHubUser(envToken),
+          verifyGitHubRepo(envToken, repo.owner, repo.name, repo.branch, repo.source),
+        ]);
+      } catch {
+        // Continue in local repo storage mode
+      }
+    }
+
+    const sessionToken = createSession(envToken, githubUser, repo);
+    res.json({
+      sessionToken,
+      githubConnected: Boolean(envToken && repo),
+      githubUser,
+      repo,
+    });
+  });
+
+  app.post('/api/auth/logout', requireSession, (req: AuthenticatedRequest, res) => {
+    if (req.sessionToken) {
+      sessions.delete(req.sessionToken);
+    }
+    res.json({ok: true});
+  });
+
+  // Connect GitHub PAT + current repo to active session for automatic sync
+  app.post('/api/github/connect', requireSession, async (req: AuthenticatedRequest, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const repoInput = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const branchInput = typeof req.body?.branch === 'string' ? req.body.branch.trim() : '';
+
+    if (!token || token.length < 10 || token.length > 300) {
+      res.status(400).json({error: 'Enter a valid GitHub Personal Access Token.'});
+      return;
+    }
+
+    const parsed = repoInput ? parseRepoIdentifier(repoInput) : null;
+    const targetOwner = parsed?.owner || req.session!.repo?.owner;
+    const targetName = parsed?.repo || req.session!.repo?.name;
+
+    if (!targetOwner || !targetName) {
+      res.status(400).json({
+        error: 'Specify your repository (owner/repo or https://github.com/owner/repo).',
+      });
+      return;
+    }
+
+    const branchOverride = branchInput && isValidBranch(branchInput) ? branchInput : undefined;
+
     try {
-      const [user, repoInfo] = await Promise.all([
-        fetchGitHubUser(envVault.githubToken),
-        fetchSingleRepo(envVault.githubToken, envVault.owner, envVault.repo, envVault.branchOverride),
+      const [githubUser, verifiedRepo] = await Promise.all([
+        fetchGitHubUser(token),
+        verifyGitHubRepo(token, targetOwner, targetName, branchOverride, 'session'),
       ]);
-      const sessionToken = createSession(envVault.githubToken, user, 'env', repoInfo);
+      req.session!.githubToken = token;
+      req.session!.githubUser = githubUser;
+      req.session!.repo = verifiedRepo;
+
       res.json({
-        sessionToken,
-        user,
-        authMethod: 'env',
-        lockedRepo: repoInfo,
+        githubConnected: true,
+        githubUser,
+        repo: verifiedRepo,
       });
     } catch (err) {
       res.status(401).json({
-        error: err instanceof Error ? err.message : 'Could not connect to configured GitHub repository.',
+        error: err instanceof Error ? err.message : 'GitHub verification failed.',
       });
     }
   });
 
-  app.get('/api/auth/github/url', (_req, res) => {
+  app.post('/api/github/disconnect', requireSession, (req: AuthenticatedRequest, res) => {
+    req.session!.githubToken = process.env.GITHUB_TOKEN?.trim() || null;
+    req.session!.githubUser = null;
+    req.session!.repo = detectDefaultRepoTarget();
+    res.json({
+      githubConnected: Boolean(req.session!.githubToken && req.session!.repo),
+      repo: req.session!.repo,
+    });
+  });
+
+  // OAuth flow to attach GitHub access token to an authenticated vault session
+  app.get('/api/auth/github/url', requireSession, (_req, res) => {
     if (!isOAuthConfigured()) {
-      res.status(400).json({
-        error: 'GitHub OAuth is not configured on this server. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET, or connect with a Personal Access Token.',
-      });
+      res.status(400).json({error: 'GitHub OAuth is not configured on this server.'});
       return;
     }
 
@@ -551,11 +776,11 @@ async function startServer(): Promise<void> {
         throw new Error(tokenData.error_description || tokenData.error || 'Token exchange failed');
       }
 
-      const user = await fetchGitHubUser(tokenData.access_token);
-      const sessionToken = createSession(tokenData.access_token, user, 'oauth');
+      const githubUser = await fetchGitHubUser(tokenData.access_token);
       const exchangeCode = crypto.randomBytes(24).toString('hex');
       pendingExchanges.set(exchangeCode, {
-        sessionToken,
+        githubToken: tokenData.access_token,
+        githubUser,
         expiresAt: Date.now() + EXCHANGE_TTL_MS,
       });
 
@@ -589,8 +814,9 @@ async function startServer(): Promise<void> {
 
   app.get(['/auth/callback', '/auth/callback/'], handleOAuthCallback);
 
-  app.post('/api/auth/exchange', (req, res) => {
+  app.post('/api/github/exchange', requireSession, async (req: AuthenticatedRequest, res) => {
     const exchangeCode = typeof req.body?.exchangeCode === 'string' ? req.body.exchangeCode : '';
+    const repoInput = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
     const record = pendingExchanges.get(exchangeCode);
     pendingExchanges.delete(exchangeCode);
 
@@ -599,84 +825,47 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const session = sessions.get(record.sessionToken);
-    if (!session) {
-      res.status(401).json({error: 'Session not found'});
-      return;
-    }
+    req.session!.githubToken = record.githubToken;
+    req.session!.githubUser = record.githubUser;
 
-    res.json({
-      sessionToken: record.sessionToken,
-      user: session.user,
-      authMethod: session.authMethod,
-      lockedRepo: session.lockedRepo,
-    });
-  });
-
-  app.post('/api/auth/pat', async (req, res) => {
-    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
-    const repoInput = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
-    const branchInput = typeof req.body?.branch === 'string' ? req.body.branch.trim() : '';
-
-    if (!token || token.length < 10 || token.length > 300) {
-      res.status(400).json({error: 'Please enter a valid GitHub Personal Access Token.'});
-      return;
-    }
-
-    let parsedRepo: {owner: string; repo: string} | null = null;
-    if (repoInput) {
-      parsedRepo = parseRepoIdentifier(repoInput);
-      if (!parsedRepo) {
-        res.status(400).json({
-          error: 'Enter your repository as owner/repo or https://github.com/owner/repo.',
-        });
+    const parsed = repoInput ? parseRepoIdentifier(repoInput) : null;
+    if (parsed) {
+      try {
+        req.session!.repo = await verifyGitHubRepo(
+          record.githubToken,
+          parsed.owner,
+          parsed.repo,
+          undefined,
+          'session',
+        );
+      } catch (err) {
+        res.status(400).json({error: err instanceof Error ? err.message : 'Repository verification failed'});
         return;
       }
-    }
-
-    const branchOverride = branchInput && isValidBranch(branchInput) ? branchInput : undefined;
-
-    try {
-      const user = await fetchGitHubUser(token);
-      let lockedRepo: RepoInfo | null = null;
-      if (parsedRepo) {
-        lockedRepo = await fetchSingleRepo(token, parsedRepo.owner, parsedRepo.repo, branchOverride);
+    } else if (req.session!.repo) {
+      try {
+        req.session!.repo = await verifyGitHubRepo(
+          record.githubToken,
+          req.session!.repo.owner,
+          req.session!.repo.name,
+          req.session!.repo.branch,
+          req.session!.repo.source,
+        );
+      } catch {
+        // Keep repo null if default repo isn't accessible
       }
-      const sessionToken = createSession(token, user, 'pat', lockedRepo);
-      res.json({
-        sessionToken,
-        user,
-        authMethod: 'pat',
-        lockedRepo,
-      });
-    } catch (err) {
-      res.status(401).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'GitHub rejected this token. Verify that it is active and has repository Contents read/write access.',
-      });
     }
-  });
 
-  app.get('/api/auth/me', requireSession, (req: AuthenticatedRequest, res) => {
     res.json({
-      user: req.session!.user,
-      authMethod: req.session!.authMethod,
-      lockedRepo: req.session!.lockedRepo,
+      githubConnected: Boolean(req.session!.githubToken && req.session!.repo),
+      githubUser: req.session!.githubUser,
+      repo: req.session!.repo,
     });
   });
 
-  app.post('/api/auth/logout', requireSession, (req: AuthenticatedRequest, res) => {
-    if (req.sessionToken) {
-      sessions.delete(req.sessionToken);
-    }
-    res.json({ok: true});
-  });
-
-  app.get('/api/repos', requireSession, async (req: AuthenticatedRequest, res) => {
-    if (req.session!.lockedRepo) {
-      res.json({repos: [req.session!.lockedRepo]});
+  app.get('/api/github/repos', requireSession, async (req: AuthenticatedRequest, res) => {
+    if (!req.session!.githubToken) {
+      res.status(400).json({error: 'Connect GitHub first to list repositories.'});
       return;
     }
     try {
@@ -685,240 +874,231 @@ async function startServer(): Promise<void> {
         '/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator',
       );
       if (!ghRes.ok) {
-        const text = await ghRes.text();
-        res.status(ghRes.status).json({error: `Could not load repositories: ${text}`});
+        res.status(ghRes.status).json({error: 'Could not load repositories'});
         return;
       }
       const repos = (await ghRes.json()) as Array<{
-        id: number;
         name: string;
         full_name: string;
         private: boolean;
         default_branch: string;
-        updated_at: string;
         html_url: string;
         owner: {login: string};
         permissions?: {push?: boolean};
       }>;
-
-      const writable = repos
-        .filter((r) => r.permissions?.push !== false)
-        .map((r) => ({
-          id: r.id,
-          name: r.name,
-          fullName: r.full_name,
-          owner: r.owner.login,
-          private: r.private,
-          defaultBranch: r.default_branch || 'main',
-          updatedAt: r.updated_at,
-          htmlUrl: r.html_url,
-        }));
-
-      res.json({repos: writable});
+      res.json({
+        repos: repos
+          .filter((r) => r.permissions?.push !== false)
+          .map((r) => ({
+            owner: r.owner.login,
+            name: r.name,
+            fullName: r.full_name,
+            branch: r.default_branch || 'main',
+            private: r.private,
+            htmlUrl: r.html_url,
+            source: 'session' as const,
+          })),
+      });
     } catch (err) {
       res.status(500).json({error: err instanceof Error ? err.message : 'Failed to list repositories'});
     }
   });
 
-  app.post('/api/repos/resolve', requireSession, async (req: AuthenticatedRequest, res) => {
-    if (req.session!.lockedRepo) {
-      res.status(403).json({error: 'This session is locked to a dedicated storage repository.'});
+  app.post('/api/github/select-repo', requireSession, async (req: AuthenticatedRequest, res) => {
+    if (!req.session!.githubToken) {
+      res.status(400).json({error: 'Connect GitHub first.'});
       return;
     }
     const parsed = parseRepoIdentifier(req.body?.repo);
     if (!parsed) {
-      res.status(400).json({error: 'Enter a valid repository (owner/repo or https://github.com/owner/repo).'});
+      res.status(400).json({error: 'Enter a valid repository (owner/repo or GitHub URL).'});
       return;
     }
     try {
-      const repoInfo = await fetchSingleRepo(req.session!.githubToken, parsed.owner, parsed.repo);
-      res.json({repo: repoInfo});
+      const repo = await verifyGitHubRepo(
+        req.session!.githubToken,
+        parsed.owner,
+        parsed.repo,
+        undefined,
+        'session',
+      );
+      req.session!.repo = repo;
+      res.json({repo, githubConnected: true});
     } catch (err) {
       res.status(404).json({error: err instanceof Error ? err.message : 'Repository not found.'});
     }
   });
 
-  app.post('/api/repos/create', requireSession, async (req: AuthenticatedRequest, res) => {
-    if (req.session!.lockedRepo) {
-      res.status(403).json({error: 'This session is locked to a dedicated storage repository.'});
-      return;
-    }
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const description =
-      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 200) : 'Secure file & PDF storage managed by GitVault';
-    const isPrivate = req.body?.private !== false;
-
-    if (!isValidSlug(name)) {
-      res.status(400).json({error: 'Repository name may only contain letters, numbers, hyphens, underscores, and dots.'});
+  // Push all local_only files in ./storage to the connected GitHub repository
+  app.post('/api/github/sync', requireSession, async (req: AuthenticatedRequest, res) => {
+    const token = req.session!.githubToken;
+    const repo = req.session!.repo;
+    if (!token || !repo) {
+      res.status(400).json({error: 'Link your GitHub token and target repository first.'});
       return;
     }
 
     try {
-      const ghRes = await githubFetch(req.session!.githubToken, '/user/repos', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          name,
-          description,
-          private: isPrivate,
-          auto_init: true,
-        }),
-      });
+      const localFiles = await walkLocalStorage(STORAGE_DIR);
+      let syncedCount = 0;
+      const errors: string[] = [];
 
-      const data = (await ghRes.json()) as {
-        id?: number;
-        name?: string;
-        full_name?: string;
-        private?: boolean;
-        default_branch?: string;
-        updated_at?: string;
-        html_url?: string;
-        owner?: {login: string};
-        message?: string;
-      };
-
-      if (!ghRes.ok || !data.name || !data.owner) {
-        res.status(ghRes.status).json({error: data.message || 'Could not create repository'});
-        return;
+      for (const item of localFiles) {
+        try {
+          const full = resolveInsideStorage(item.path);
+          const buffer = await fs.promises.readFile(full);
+          await uploadBufferToGitHub(token, repo, item.path, buffer, true);
+          syncedCount++;
+        } catch (err) {
+          errors.push(`${item.path}: ${err instanceof Error ? err.message : 'Sync failed'}`);
+        }
       }
 
-      res.status(201).json({
-        repo: {
-          id: data.id,
-          name: data.name,
-          fullName: data.full_name,
-          owner: data.owner.login,
-          private: Boolean(data.private),
-          defaultBranch: data.default_branch || 'main',
-          updatedAt: data.updated_at || new Date().toISOString(),
-          htmlUrl: data.html_url,
-        },
-      });
+      res.json({syncedCount, errors});
     } catch (err) {
-      res.status(500).json({error: err instanceof Error ? err.message : 'Failed to create repository'});
+      res.status(500).json({error: err instanceof Error ? err.message : 'GitHub sync failed'});
     }
   });
 
-  function resolveAuthorizedRepoParams(
-    session: SessionRecord,
-    owner: unknown,
-    repo: unknown,
-    branch: unknown,
-  ): {owner: string; repo: string; branch: string} | null {
-    if (session.lockedRepo) {
-      return {
-        owner: session.lockedRepo.owner,
-        repo: session.lockedRepo.name,
-        branch: session.lockedRepo.defaultBranch,
-      };
-    }
-    if (!isValidSlug(owner) || !isValidSlug(repo) || !isValidBranch(branch)) {
-      return null;
-    }
-    return {owner, repo, branch};
-  }
-
+  // List files stored in current repo (merged ./storage + remote storage/ when connected)
   app.get('/api/files', requireSession, async (req: AuthenticatedRequest, res) => {
-    const resolved = resolveAuthorizedRepoParams(
-      req.session!,
-      req.query.owner,
-      req.query.repo,
-      req.query.branch,
-    );
-    if (!resolved) {
-      res.status(400).json({error: 'Invalid repository or branch parameter'});
-      return;
-    }
-    const {owner, repo, branch} = resolved;
-
     try {
-      const [treeRes, commitsRes] = await Promise.all([
-        githubFetch(
-          req.session!.githubToken,
-          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-        ),
-        githubFetch(
-          req.session!.githubToken,
-          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(branch)}&per_page=10`,
-        ),
-      ]);
+      const localFiles = await walkLocalStorage(STORAGE_DIR);
+      const token = req.session!.githubToken;
+      const repo = req.session!.repo;
 
-      if (treeRes.status === 404 || treeRes.status === 409) {
-        res.json({files: [], commits: [], isEmptyRepo: true});
-        return;
-      }
-
-      if (!treeRes.ok) {
-        const text = await treeRes.text();
-        res.status(treeRes.status).json({error: `Failed to read repository tree: ${text}`});
-        return;
-      }
-
-      const treeData = (await treeRes.json()) as {
-        truncated?: boolean;
-        tree: Array<{
+      const merged = new Map<
+        string,
+        {
           path: string;
-          type: 'blob' | 'tree' | 'commit';
-          sha: string;
-          size?: number;
-        }>;
-      };
+          repoPath: string;
+          name: string;
+          displayName: string;
+          folder: string;
+          sha: string | null;
+          size: number;
+          isEncrypted: boolean;
+          extension: string;
+          isPdf: boolean;
+          syncState: 'synced' | 'local_only' | 'remote_only';
+          updatedAt: string | null;
+          htmlUrl: string | null;
+        }
+      >();
 
-      const files = treeData.tree
-        .filter((item) => item.type === 'blob')
-        .map((item) => {
-          const baseName = path.posix.basename(item.path);
-          const dirName = path.posix.dirname(item.path);
-          const isEncrypted = baseName.endsWith('.gitvault');
-          const displayName = isEncrypted ? baseName.slice(0, -'.gitvault'.length) : baseName;
-          const ext = path.posix.extname(displayName).toLowerCase().replace('.', '');
-          return {
-            path: item.path,
-            name: baseName,
-            displayName,
-            folder: dirName === '.' ? '' : dirName,
-            sha: item.sha,
-            size: item.size ?? 0,
-            isEncrypted,
-            extension: ext,
-            isPdf: ext === 'pdf',
-            htmlUrl: `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeRepoPath(branch)}/${encodeRepoPath(item.path)}`,
-          };
-        })
-        .sort((a, b) => {
-          const aVault = a.path.startsWith('vault/') ? 0 : 1;
-          const bVault = b.path.startsWith('vault/') ? 0 : 1;
-          if (aVault !== bVault) return aVault - bVault;
-          return a.path.localeCompare(b.path);
+      for (const lf of localFiles) {
+        const baseName = path.posix.basename(lf.path);
+        const dirName = path.posix.dirname(lf.path);
+        const isEncrypted = baseName.endsWith('.gitvault');
+        const displayName = isEncrypted ? baseName.slice(0, -'.gitvault'.length) : baseName;
+        const ext = path.posix.extname(displayName).toLowerCase().replace('.', '');
+        merged.set(lf.path, {
+          path: lf.path,
+          repoPath: `storage/${lf.path}`,
+          name: baseName,
+          displayName,
+          folder: dirName === '.' ? '' : dirName,
+          sha: null,
+          size: lf.size,
+          isEncrypted,
+          extension: ext,
+          isPdf: ext === 'pdf',
+          syncState: 'local_only',
+          updatedAt: lf.updatedAt,
+          htmlUrl: null,
         });
+      }
 
       let commits: Array<{sha: string; message: string; date: string; author: string; htmlUrl: string}> = [];
-      if (commitsRes.ok) {
-        const rawCommits = (await commitsRes.json()) as Array<{
-          sha: string;
-          html_url: string;
-          commit: {message: string; author?: {name?: string; date?: string}};
-        }>;
-        commits = rawCommits.map((c) => ({
-          sha: c.sha,
-          message: c.commit.message.split('\n')[0],
-          date: c.commit.author?.date || '',
-          author: c.commit.author?.name || owner,
-          htmlUrl: c.html_url,
-        }));
+
+      if (token && repo) {
+        const [treeRes, commitsRes] = await Promise.all([
+          githubFetch(
+            token,
+            `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/git/trees/${encodeURIComponent(repo.branch)}?recursive=1`,
+          ),
+          githubFetch(
+            token,
+            `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/commits?sha=${encodeURIComponent(repo.branch)}&path=storage&per_page=15`,
+          ),
+        ]);
+
+        if (treeRes.ok) {
+          const treeData = (await treeRes.json()) as {
+            tree: Array<{path: string; type: string; sha: string; size?: number}>;
+          };
+          for (const item of treeData.tree) {
+            if (item.type !== 'blob' || !item.path.startsWith('storage/')) continue;
+            const relPath = item.path.slice('storage/'.length);
+            if (!isValidRelativeStoragePath(relPath)) continue;
+
+            const existing = merged.get(relPath);
+            const htmlUrl = `https://github.com/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/blob/${encodeRepoPath(repo.branch)}/${encodeRepoPath(item.path)}`;
+
+            if (existing) {
+              existing.sha = item.sha;
+              existing.syncState = 'synced';
+              existing.htmlUrl = htmlUrl;
+            } else {
+              const baseName = path.posix.basename(relPath);
+              const dirName = path.posix.dirname(relPath);
+              const isEncrypted = baseName.endsWith('.gitvault');
+              const displayName = isEncrypted ? baseName.slice(0, -'.gitvault'.length) : baseName;
+              const ext = path.posix.extname(displayName).toLowerCase().replace('.', '');
+              merged.set(relPath, {
+                path: relPath,
+                repoPath: item.path,
+                name: baseName,
+                displayName,
+                folder: dirName === '.' ? '' : dirName,
+                sha: item.sha,
+                size: item.size ?? 0,
+                isEncrypted,
+                extension: ext,
+                isPdf: ext === 'pdf',
+                syncState: 'remote_only',
+                updatedAt: null,
+                htmlUrl,
+              });
+            }
+          }
+        }
+
+        if (commitsRes.ok) {
+          const rawCommits = (await commitsRes.json()) as Array<{
+            sha: string;
+            html_url: string;
+            commit: {message: string; author?: {name?: string; date?: string}};
+          }>;
+          commits = rawCommits.map((c) => ({
+            sha: c.sha,
+            message: c.commit.message.split('\n')[0],
+            date: c.commit.author?.date || '',
+            author: c.commit.author?.name || repo.owner,
+            htmlUrl: c.html_url,
+          }));
+        }
       }
+
+      const files = Array.from(merged.values()).sort((a, b) => {
+        if (a.updatedAt && b.updatedAt) {
+          return b.updatedAt.localeCompare(a.updatedAt);
+        }
+        return a.path.localeCompare(b.path);
+      });
 
       res.json({
         files,
         commits,
-        truncated: Boolean(treeData.truncated),
-        isEmptyRepo: false,
+        githubConnected: Boolean(token && repo),
+        repo,
       });
     } catch (err) {
       res.status(500).json({error: err instanceof Error ? err.message : 'Failed to list files'});
     }
   });
 
+  // Upload file to current repo ./storage/ and automatically commit to GitHub when connected
   app.post(
     '/api/upload',
     requireSession,
@@ -926,7 +1106,7 @@ async function startServer(): Promise<void> {
       upload.single('file')(req, res, (err: unknown) => {
         if (err instanceof multer.MulterError) {
           if (err.code === 'LIMIT_FILE_SIZE') {
-            res.status(413).json({error: 'File exceeds the 25 MB GitHub storage upload limit.'});
+            res.status(413).json({error: 'File exceeds the 25 MB upload limit.'});
             return;
           }
           res.status(400).json({error: err.message});
@@ -940,183 +1120,173 @@ async function startServer(): Promise<void> {
       });
     },
     async (req: AuthenticatedRequest, res: Response) => {
-      const resolved = resolveAuthorizedRepoParams(
-        req.session!,
-        req.body?.owner,
-        req.body?.repo,
-        req.body?.branch,
-      );
-      if (!resolved) {
-        res.status(400).json({error: 'Invalid repository or branch parameter'});
-        return;
-      }
-      const {owner, repo, branch} = resolved;
-
-      const overwrite = req.body?.overwrite === 'true';
-      const folder = sanitizeVaultFolder(req.body?.folder);
-
       if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
         res.status(400).json({error: 'No non-empty file provided'});
         return;
       }
 
+      const subfolder = sanitizeSubfolder(req.body?.folder);
       const safeFileName = sanitizeFileName(req.file.originalname);
-      let targetPath = `${folder}/${safeFileName}`;
-      let existingSha: string | undefined;
+      let relPath = subfolder ? `${subfolder}/${safeFileName}` : safeFileName;
+      let resolvedPath = resolveInsideStorage(relPath);
+
+      // Prevent silent overwrite of existing stored files
+      if (fs.existsSync(resolvedPath)) {
+        const suffix = crypto.randomBytes(2).toString('hex');
+        let nextName: string;
+        if (safeFileName.endsWith('.gitvault')) {
+          const inner = safeFileName.slice(0, -'.gitvault'.length);
+          const ext = path.posix.extname(inner);
+          const stem = ext ? inner.slice(0, -ext.length) : inner;
+          nextName = `${stem}-${suffix}${ext}.gitvault`;
+        } else {
+          const ext = path.posix.extname(safeFileName);
+          const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
+          nextName = `${stem}-${suffix}${ext}`;
+        }
+        relPath = subfolder ? `${subfolder}/${nextName}` : nextName;
+        resolvedPath = resolveInsideStorage(relPath);
+      }
 
       try {
-        const checkRes = await githubFetch(
-          req.session!.githubToken,
-          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPath(targetPath)}?ref=${encodeURIComponent(branch)}`,
-        );
+        await fs.promises.mkdir(path.dirname(resolvedPath), {recursive: true});
+        await fs.promises.writeFile(resolvedPath, req.file.buffer);
+        const sha256 = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
 
-        if (checkRes.ok) {
-          const existing = (await checkRes.json()) as {sha?: string};
-          if (overwrite && existing.sha) {
-            existingSha = existing.sha;
-          } else {
-            const suffix = crypto.randomBytes(2).toString('hex');
-            if (safeFileName.endsWith('.gitvault')) {
-              const inner = safeFileName.slice(0, -'.gitvault'.length);
-              const ext = path.posix.extname(inner);
-              const stem = ext ? inner.slice(0, -ext.length) : inner;
-              targetPath = `${folder}/${stem}-${suffix}${ext}.gitvault`;
-            } else {
-              const ext = path.posix.extname(safeFileName);
-              const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
-              targetPath = `${folder}/${stem}-${suffix}${ext}`;
-            }
+        const token = req.session!.githubToken;
+        const repo = req.session!.repo;
+
+        if (token && repo) {
+          try {
+            const gh = await uploadBufferToGitHub(token, repo, relPath, req.file.buffer);
+            res.status(201).json({
+              path: relPath,
+              repoPath: `storage/${relPath}`,
+              size: req.file.buffer.length,
+              sha256,
+              syncState: 'synced',
+              sha: gh.sha,
+              commitSha: gh.commitSha,
+              commitUrl: gh.commitUrl,
+              htmlUrl: gh.htmlUrl,
+            });
+            return;
+          } catch (ghErr) {
+            res.status(201).json({
+              path: relPath,
+              repoPath: `storage/${relPath}`,
+              size: req.file.buffer.length,
+              sha256,
+              syncState: 'local_only',
+              syncWarning: ghErr instanceof Error ? ghErr.message : 'GitHub push failed',
+            });
+            return;
           }
         }
 
-        const sha256 = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
-        const contentBase64 = req.file.buffer.toString('base64');
-        const commitMessage = `Store ${path.posix.basename(targetPath)} via GitVault`;
-
-        const putRes = await githubFetch(
-          req.session!.githubToken,
-          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPath(targetPath)}`,
-          {
-            method: 'PUT',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              message: commitMessage,
-              content: contentBase64,
-              branch,
-              ...(existingSha ? {sha: existingSha} : {}),
-            }),
-          },
-        );
-
-        const putData = (await putRes.json()) as {
-          content?: {path: string; sha: string; size: number; html_url: string};
-          commit?: {sha: string; html_url: string};
-          message?: string;
-        };
-
-        if (!putRes.ok || !putData.content) {
-          res.status(putRes.status).json({error: putData.message || 'GitHub upload failed'});
-          return;
-        }
-
         res.status(201).json({
-          path: putData.content.path,
-          sha: putData.content.sha,
-          size: putData.content.size,
-          htmlUrl: putData.content.html_url,
-          commitSha: putData.commit?.sha || '',
-          commitUrl: putData.commit?.html_url || '',
+          path: relPath,
+          repoPath: `storage/${relPath}`,
+          size: req.file.buffer.length,
           sha256,
+          syncState: 'local_only',
         });
       } catch (err) {
-        res.status(500).json({error: err instanceof Error ? err.message : 'Upload to GitHub failed'});
+        res.status(500).json({error: err instanceof Error ? err.message : 'Failed to store file'});
       }
     },
   );
 
   app.get('/api/files/raw', requireSession, async (req: AuthenticatedRequest, res) => {
-    const resolved = resolveAuthorizedRepoParams(
-      req.session!,
-      req.query.owner,
-      req.query.repo,
-      req.query.branch,
-    );
-    const filePath = req.query.path;
-
-    if (!resolved || !isValidRepoPath(filePath)) {
-      res.status(400).json({error: 'Invalid file request parameters'});
+    const relPath = req.query.path;
+    if (!isValidRelativeStoragePath(relPath)) {
+      res.status(400).json({error: 'Invalid file path'});
       return;
     }
-    const {owner, repo, branch} = resolved;
 
     try {
-      const ghRes = await githubFetch(
-        req.session!.githubToken,
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPath(filePath)}?ref=${encodeURIComponent(branch)}`,
-        {
-          headers: {
-            Accept: 'application/vnd.github.raw+json',
-          },
-        },
-      );
-
-      if (!ghRes.ok) {
-        res.status(ghRes.status).json({error: 'Failed to retrieve file from GitHub'});
+      const resolved = resolveInsideStorage(relPath);
+      if (fs.existsSync(resolved)) {
+        const buffer = await fs.promises.readFile(resolved);
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(buffer);
         return;
       }
 
-      const arrayBuffer = await ghRes.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
+      const token = req.session!.githubToken;
+      const repo = req.session!.repo;
+      if (token && repo) {
+        const remotePath = `storage/${relPath}`;
+        const ghRes = await githubFetch(
+          token,
+          `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(remotePath)}?ref=${encodeURIComponent(repo.branch)}`,
+          {headers: {Accept: 'application/vnd.github.raw+json'}},
+        );
+        if (ghRes.ok) {
+          const buffer = Buffer.from(await ghRes.arrayBuffer());
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(buffer);
+          return;
+        }
+      }
 
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(buffer);
+      res.status(404).json({error: 'File not found'});
     } catch (err) {
-      res.status(500).json({error: err instanceof Error ? err.message : 'Failed to fetch file bytes'});
+      res.status(500).json({error: err instanceof Error ? err.message : 'Failed to read file'});
     }
   });
 
   app.delete('/api/files', requireSession, async (req: AuthenticatedRequest, res) => {
-    const resolved = resolveAuthorizedRepoParams(
-      req.session!,
-      req.body?.owner,
-      req.body?.repo,
-      req.body?.branch,
-    );
-    const filePath = req.body?.path;
-    const sha = req.body?.sha;
+    const relPath = req.body?.path;
+    const sha = typeof req.body?.sha === 'string' ? req.body.sha : '';
 
-    if (
-      !resolved ||
-      !isValidRepoPath(filePath) ||
-      typeof sha !== 'string' ||
-      !/^[a-fA-F0-9]{40}$/.test(sha)
-    ) {
-      res.status(400).json({error: 'Invalid delete parameters'});
+    if (!isValidRelativeStoragePath(relPath)) {
+      res.status(400).json({error: 'Invalid file path'});
       return;
     }
-    const {owner, repo, branch} = resolved;
 
     try {
-      const ghRes = await githubFetch(
-        req.session!.githubToken,
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPath(filePath)}`,
-        {
-          method: 'DELETE',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            message: `Remove ${path.posix.basename(filePath)} via GitVault`,
-            sha,
-            branch,
-          }),
-        },
-      );
+      const resolved = resolveInsideStorage(relPath);
+      if (fs.existsSync(resolved)) {
+        await fs.promises.unlink(resolved);
+      }
 
-      if (!ghRes.ok) {
-        const data = (await ghRes.json().catch(() => ({}))) as {message?: string};
-        res.status(ghRes.status).json({error: data.message || 'Could not delete file from GitHub'});
-        return;
+      const token = req.session!.githubToken;
+      const repo = req.session!.repo;
+      if (token && repo) {
+        const remotePath = `storage/${relPath}`;
+        let targetSha = /^[a-fA-F0-9]{40}$/.test(sha) ? sha : '';
+
+        if (!targetSha) {
+          const checkRes = await githubFetch(
+            token,
+            `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(remotePath)}?ref=${encodeURIComponent(repo.branch)}`,
+          );
+          if (checkRes.ok) {
+            const meta = (await checkRes.json()) as {sha?: string};
+            targetSha = meta.sha || '';
+          }
+        }
+
+        if (targetSha) {
+          await githubFetch(
+            token,
+            `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(remotePath)}`,
+            {
+              method: 'DELETE',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                message: `Remove ${path.posix.basename(relPath)} from storage/`,
+                sha: targetSha,
+                branch: repo.branch,
+              }),
+            },
+          );
+        }
       }
 
       res.json({ok: true});
