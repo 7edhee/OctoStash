@@ -1,4 +1,5 @@
-const MAGIC_HEADER = new TextEncoder().encode('GITVAULT');
+const MAGIC_HEADER = new TextEncoder().encode('OCTOSTASH');
+const LEGACY_MAGIC_HEADER = new TextEncoder().encode('GITVAULT');
 const FORMAT_VERSION = 1;
 const PBKDF2_ITERATIONS = 250_000;
 
@@ -104,28 +105,36 @@ export function parseVaultEnvelopeHeader(buffer: ArrayBuffer): {
   cipherBytes: Uint8Array;
 } {
   const bytes = new Uint8Array(buffer);
-  const minHeader = MAGIC_HEADER.length + 2 + 4;
-  if (bytes.length < minHeader) {
-    throw new Error('File is too small to be a valid GitVault archive.');
-  }
-
-  for (let i = 0; i < MAGIC_HEADER.length; i++) {
-    if (bytes[i] !== MAGIC_HEADER[i]) {
-      throw new Error('Invalid GitVault file signature.');
+  const matchesHeader = (header: Uint8Array): boolean => {
+    if (bytes.length < header.length + 2 + 4) return false;
+    for (let i = 0; i < header.length; i++) {
+      if (bytes[i] !== header[i]) return false;
     }
+    return true;
+  };
+
+  const activeHeader = matchesHeader(MAGIC_HEADER)
+    ? MAGIC_HEADER
+    : matchesHeader(LEGACY_MAGIC_HEADER)
+      ? LEGACY_MAGIC_HEADER
+      : null;
+
+  if (!activeHeader) {
+    throw new Error('Invalid OctoStash file signature.');
   }
 
+  const minHeader = activeHeader.length + 2 + 4;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const version = view.getUint16(MAGIC_HEADER.length, false);
+  const version = view.getUint16(activeHeader.length, false);
   if (version !== FORMAT_VERSION) {
-    throw new Error(`Unsupported GitVault version (${version}).`);
+    throw new Error(`Unsupported OctoStash version (${version}).`);
   }
 
-  const metaLen = view.getUint32(MAGIC_HEADER.length + 2, false);
+  const metaLen = view.getUint32(activeHeader.length + 2, false);
   const metaStart = minHeader;
   const metaEnd = metaStart + metaLen;
   if (metaLen === 0 || metaEnd > bytes.length) {
-    throw new Error('Corrupted GitVault metadata header.');
+    throw new Error('Corrupted OctoStash metadata header.');
   }
 
   const metaJson = new TextDecoder().decode(bytes.subarray(metaStart, metaEnd));
@@ -174,7 +183,28 @@ export function inferMimeType(fileName: string): string {
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.log')) return 'text/plain';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (
+    lower.endsWith('.txt') ||
+    lower.endsWith('.md') ||
+    lower.endsWith('.log') ||
+    lower.endsWith('.ts') ||
+    lower.endsWith('.tsx') ||
+    lower.endsWith('.js') ||
+    lower.endsWith('.jsx') ||
+    lower.endsWith('.py') ||
+    lower.endsWith('.css') ||
+    lower.endsWith('.yaml') ||
+    lower.endsWith('.yml') ||
+    lower.endsWith('.xml') ||
+    lower.endsWith('.env')
+  ) {
+    return 'text/plain';
+  }
   if (lower.endsWith('.json')) return 'application/json';
   if (lower.endsWith('.csv')) return 'text/csv';
   return 'application/octet-stream';

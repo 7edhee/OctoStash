@@ -24,7 +24,7 @@ export function FilePreviewModal({
   const [promptPassphrase, setPromptPassphrase] = useState('');
   const [rawBuffer, setRawBuffer] = useState<ArrayBuffer | null>(null);
 
-  const [previewKind, setPreviewKind] = useState<'pdf' | 'image' | 'text' | 'binary' | null>(null);
+  const [previewKind, setPreviewKind] = useState<'pdf' | 'image' | 'video' | 'audio' | 'text' | 'binary' | null>(null);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [textContent, setTextContent] = useState<string | null>(null);
   const [decryptedSize, setDecryptedSize] = useState<number | null>(null);
@@ -65,6 +65,18 @@ export function FilePreviewModal({
         setObjectUrl(url);
         setTextContent(null);
         setPreviewKind('image');
+      } else if (mime.startsWith('video/')) {
+        const url = URL.createObjectURL(new Blob([copy.buffer], {type: mime}));
+        createdUrl = url;
+        setObjectUrl(url);
+        setTextContent(null);
+        setPreviewKind('video');
+      } else if (mime.startsWith('audio/')) {
+        const url = URL.createObjectURL(new Blob([copy.buffer], {type: mime}));
+        createdUrl = url;
+        setObjectUrl(url);
+        setTextContent(null);
+        setPreviewKind('audio');
       } else if (mime.startsWith('text/') || mime === 'application/json') {
         const decoded = new TextDecoder().decode(copy.subarray(0, 512_000));
         setTextContent(decoded);
@@ -175,6 +187,12 @@ export function FilePreviewModal({
       } else if (mime.startsWith('image/')) {
         setObjectUrl(URL.createObjectURL(new Blob([copy.buffer], {type: mime})));
         setPreviewKind('image');
+      } else if (mime.startsWith('video/')) {
+        setObjectUrl(URL.createObjectURL(new Blob([copy.buffer], {type: mime})));
+        setPreviewKind('video');
+      } else if (mime.startsWith('audio/')) {
+        setObjectUrl(URL.createObjectURL(new Blob([copy.buffer], {type: mime})));
+        setPreviewKind('audio');
       } else if (mime.startsWith('text/') || mime === 'application/json') {
         setTextContent(new TextDecoder().decode(copy.subarray(0, 512_000)));
         setPreviewKind('text');
@@ -327,6 +345,21 @@ export function FilePreviewModal({
               referrerPolicy="no-referrer"
               className="max-w-full max-h-full object-contain rounded-lg border border-zinc-200 bg-white"
             />
+          )}
+
+          {!loading && !needsPassphrase && !error && previewKind === 'video' && objectUrl && (
+            <video
+              src={objectUrl}
+              controls
+              className="max-w-full max-h-full rounded-lg border border-zinc-200 bg-black"
+            />
+          )}
+
+          {!loading && !needsPassphrase && !error && previewKind === 'audio' && objectUrl && (
+            <div className="bg-white border border-zinc-200 rounded-xl p-6 w-full max-w-md space-y-3 text-center">
+              <p className="text-sm font-medium text-zinc-900 truncate">{file.displayName}</p>
+              <audio src={objectUrl} controls className="w-full" />
+            </div>
           )}
 
           {!loading && !needsPassphrase && !error && previewKind === 'text' && textContent !== null && (

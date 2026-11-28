@@ -15,6 +15,7 @@ import {
   Lock,
   LockOpen,
   LogOut,
+  Pencil,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -87,8 +88,11 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const unlockSectionRef = useRef<HTMLDivElement | null>(null);
 
-  // Preview & inline delete confirmation
+  // Preview, inline rename & inline delete confirmation
   const [previewFile, setPreviewFile] = useState<VaultFile | null>(null);
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [savingRename, setSavingRename] = useState(false);
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [deletingPath, setDeletingPath] = useState<string | null>(null);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
@@ -387,8 +391,8 @@ export default function App() {
         setUploadNotice(`Skipped empty file "${file.name}".`);
         continue;
       }
-      if (file.size > 24 * 1024 * 1024) {
-        setUploadNotice(`"${file.name}" exceeds the 24 MB upload limit.`);
+      if (file.size > 30 * 1024 * 1024) {
+        setUploadNotice(`"${file.name}" exceeds the 30 MB upload limit.`);
         continue;
       }
 
@@ -412,7 +416,7 @@ export default function App() {
 
         if (encryptionEnabled) {
           uploadBlob = await encryptFileForVault(file, vaultPassphrase);
-          uploadFileName = `${file.name}.gitvault`;
+          uploadFileName = `${file.name}.octostash`;
           setUploadTasks((prev) =>
             prev.map((t) => (t.id === taskId ? {...t, status: 'uploading'} : t)),
           );
@@ -542,6 +546,37 @@ export default function App() {
     }
   };
 
+  const handleRenameFile = async (file: VaultFile) => {
+    if (!sessionToken || !renameValue.trim()) return;
+    setSavingRename(true);
+    setFilesError(null);
+    try {
+      const res = await fetch('/api/files/rename', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({
+          path: file.path,
+          newName: renameValue.trim(),
+          sha: file.sha || '',
+        }),
+      });
+      const data = (await res.json()) as {error?: string};
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to rename file.');
+      }
+      setRenamingPath(null);
+      setRenameValue('');
+      await loadFiles();
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : 'Rename failed.');
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
   const filteredFiles = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return files.filter((file) => {
@@ -583,7 +618,7 @@ export default function App() {
             }}
             className="text-lg font-bold tracking-tight text-zinc-950 whitespace-nowrap shrink-0"
           >
-            GitVault
+            OctoStash
           </a>
 
           {sessionToken ? (
@@ -665,20 +700,20 @@ export default function App() {
             <div className="lg:col-span-7 space-y-8">
               <div className="space-y-4">
                 <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
-                  Minimal secure file &amp; PDF storage inside this repository.
+                  Minimal secure storage for any file up to 30 MB.
                 </h1>
                 <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
-                  Upload PDFs and documents directly into <span className="font-mono text-sm text-zinc-900">storage/</span> inside this repository, with automatic GitHub commit syncing and optional browser-side AES-256-GCM encryption.
+                  Upload PDFs, images, archives, code, or any file under 30 MB directly into <span className="font-mono text-sm text-zinc-900">storage/</span> inside this repository, with automatic GitHub commit syncing and optional AES-256-GCM encryption.
                 </p>
               </div>
 
               <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
                 <div className="py-5">
                   <h2 className="text-sm font-semibold text-zinc-950">
-                    01. Current Repository Storage
+                    01. Any File Type Under 30 MB
                   </h2>
                   <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Every uploaded PDF or file is stored immediately under <span className="font-mono text-xs text-zinc-800">storage/</span> in this repository with sanitized filenames and path confinement.
+                    Every uploaded file is stored immediately under <span className="font-mono text-xs text-zinc-800">storage/</span> in this repository with sanitized filenames and strict path confinement.
                   </p>
                 </div>
                 <div id="encryption" className="py-5">
@@ -924,7 +959,7 @@ export default function App() {
                         setVaultPassphrase(e.target.value);
                         setUploadNotice(null);
                       }}
-                      placeholder="Passphrase used to encrypt & decrypt .gitvault files locally"
+                      placeholder="Passphrase used to encrypt & decrypt .octostash files locally"
                       className="flex-1 h-9 px-3 rounded-lg border border-zinc-200 bg-zinc-50 text-xs font-mono text-zinc-950 focus:outline-none focus:bg-white focus:border-zinc-900"
                     />
                     <button
@@ -1001,14 +1036,14 @@ export default function App() {
                   >
                     <Upload className="w-6 h-6 text-zinc-700 mx-auto mb-3" aria-hidden="true" />
                     <p className="text-sm font-semibold text-zinc-950">
-                      Drop PDFs or files here to store in this repository
+                      Drop any files here (PDFs, images, archives, documents) to store in this repository
                     </p>
                     <p className="text-xs text-zinc-500 mt-1.5 font-mono">
                       storage/{targetSubfolder ? `${targetSubfolder}/` : ''} ·{' '}
                       {githubConnected && activeRepo
                         ? `Auto-commits to ${activeRepo.fullName}`
                         : 'Saved in repo storage/ (link GitHub above to auto-push)'}{' '}
-                      · {encryptionEnabled ? 'AES-256-GCM Encrypted' : 'Direct'} · Max 24 MB
+                      · {encryptionEnabled ? 'AES-256-GCM Encrypted' : 'Direct'} · Any file under 30 MB
                     </p>
                   </div>
 
@@ -1203,40 +1238,84 @@ export default function App() {
                               const isConfirmingDelete = confirmDeletePath === file.path;
                               const isDeleting = deletingPath === file.path;
                               const isDownloading = downloadingPath === file.path;
+                              const isRenaming = renamingPath === file.path;
 
                               return (
                                 <tr key={file.path} className="hover:bg-zinc-50/80 transition-colors">
                                   <td className="py-2.5 px-4 max-w-[320px]">
-                                    <button
-                                      type="button"
-                                      onClick={() => setPreviewFile(file)}
-                                      className="flex items-center gap-3 min-w-0 text-left group cursor-pointer"
-                                    >
-                                      {file.isEncrypted ? (
-                                        <FileLock2
-                                          className="w-4 h-4 text-emerald-700 shrink-0"
-                                          aria-hidden="true"
+                                    {isRenaming ? (
+                                      <form
+                                        onSubmit={(e) => {
+                                          e.preventDefault();
+                                          void handleRenameFile(file);
+                                        }}
+                                        className="flex items-center gap-2"
+                                      >
+                                        <input
+                                          type="text"
+                                          value={renameValue}
+                                          onChange={(e) => setRenameValue(e.target.value)}
+                                          autoFocus
+                                          required
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Escape') {
+                                              setRenamingPath(null);
+                                              setRenameValue('');
+                                            }
+                                          }}
+                                          className="h-8 flex-1 min-w-[140px] px-2.5 rounded-md border border-zinc-300 bg-white text-xs font-medium text-zinc-950 focus:outline-none focus:border-zinc-950"
                                         />
-                                      ) : file.isPdf ? (
-                                        <FileText
-                                          className="w-4 h-4 text-zinc-700 shrink-0"
-                                          aria-hidden="true"
-                                        />
-                                      ) : (
-                                        <FileIcon
-                                          className="w-4 h-4 text-zinc-400 shrink-0"
-                                          aria-hidden="true"
-                                        />
-                                      )}
-                                      <div className="min-w-0">
-                                        <div className="text-sm font-medium text-zinc-950 truncate group-hover:underline underline-offset-2">
-                                          {file.displayName}
+                                        <button
+                                          type="submit"
+                                          disabled={savingRename || !renameValue.trim()}
+                                          className="h-8 px-2.5 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                                        >
+                                          {savingRename ? 'Saving...' : 'Save'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={savingRename}
+                                          onClick={() => {
+                                            setRenamingPath(null);
+                                            setRenameValue('');
+                                          }}
+                                          className="h-8 px-2 rounded-md border border-zinc-200 text-xs text-zinc-600 hover:bg-zinc-50 cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </form>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewFile(file)}
+                                        className="flex items-center gap-3 min-w-0 text-left group cursor-pointer"
+                                      >
+                                        {file.isEncrypted ? (
+                                          <FileLock2
+                                            className="w-4 h-4 text-emerald-700 shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                        ) : file.isPdf ? (
+                                          <FileText
+                                            className="w-4 h-4 text-zinc-700 shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                        ) : (
+                                          <FileIcon
+                                            className="w-4 h-4 text-zinc-400 shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                        )}
+                                        <div className="min-w-0">
+                                          <div className="text-sm font-medium text-zinc-950 truncate group-hover:underline underline-offset-2">
+                                            {file.displayName}
+                                          </div>
+                                          <div className="text-xs text-zinc-500 font-mono truncate">
+                                            {file.repoPath}
+                                          </div>
                                         </div>
-                                        <div className="text-xs text-zinc-500 font-mono truncate">
-                                          {file.repoPath}
-                                        </div>
-                                      </div>
-                                    </button>
+                                      </button>
+                                    )}
                                   </td>
 
                                   <td className="py-2.5 px-4 hidden md:table-cell text-xs whitespace-nowrap">
@@ -1289,6 +1368,18 @@ export default function App() {
                                           className="h-8 px-2.5 rounded-md text-xs font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100 transition-colors cursor-pointer"
                                         >
                                           Preview
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setConfirmDeletePath(null);
+                                            setRenamingPath(file.path);
+                                            setRenameValue(file.displayName);
+                                          }}
+                                          aria-label={`Rename ${file.displayName}`}
+                                          className="h-8 w-8 rounded-md text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 transition-colors inline-flex items-center justify-center cursor-pointer"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
                                         </button>
                                         <button
                                           type="button"
@@ -1479,7 +1570,7 @@ export default function App() {
 
       <footer className="border-t border-zinc-200 bg-white">
         <div className="max-w-6xl mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
-          <span>GitVault — Current repository storage (/storage)</span>
+          <span>OctoStash — Current repository storage (/storage)</span>
           <span>Passcode-protected · Web Crypto AES-256-GCM</span>
         </div>
       </footer>

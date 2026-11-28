@@ -16,7 +16,7 @@ const PORT = 3000;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const EXCHANGE_TTL_MS = 60 * 1000; // 60 seconds
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_UPLOAD_BYTES = 30 * 1024 * 1024 + 64 * 1024; // 30 MB + encryption header headroom
 
 const STORAGE_DIR = path.resolve(__dirname, 'storage');
 const AUTH_STATE_FILE = path.resolve(__dirname, '.vault-auth.json');
@@ -301,7 +301,7 @@ async function githubFetch(githubToken: string, apiPath: string, init: RequestIn
   headers.set('Authorization', `Bearer ${githubToken}`);
   headers.set('Accept', headers.get('Accept') || 'application/vnd.github+json');
   headers.set('X-GitHub-Api-Version', '2022-11-28');
-  headers.set('User-Agent', 'GitVault-Storage');
+  headers.set('User-Agent', 'OctoStash-Storage');
 
   return fetch(url, {
     ...init,
@@ -989,8 +989,13 @@ async function startServer(): Promise<void> {
       for (const lf of localFiles) {
         const baseName = path.posix.basename(lf.path);
         const dirName = path.posix.dirname(lf.path);
-        const isEncrypted = baseName.endsWith('.gitvault');
-        const displayName = isEncrypted ? baseName.slice(0, -'.gitvault'.length) : baseName;
+        const encSuffix = baseName.endsWith('.octostash')
+          ? '.octostash'
+          : baseName.endsWith('.gitvault')
+            ? '.gitvault'
+            : '';
+        const isEncrypted = Boolean(encSuffix);
+        const displayName = isEncrypted ? baseName.slice(0, -encSuffix.length) : baseName;
         const ext = path.posix.extname(displayName).toLowerCase().replace('.', '');
         merged.set(lf.path, {
           path: lf.path,
@@ -1042,8 +1047,13 @@ async function startServer(): Promise<void> {
             } else {
               const baseName = path.posix.basename(relPath);
               const dirName = path.posix.dirname(relPath);
-              const isEncrypted = baseName.endsWith('.gitvault');
-              const displayName = isEncrypted ? baseName.slice(0, -'.gitvault'.length) : baseName;
+              const encSuffix = baseName.endsWith('.octostash')
+                ? '.octostash'
+                : baseName.endsWith('.gitvault')
+                  ? '.gitvault'
+                  : '';
+              const isEncrypted = Boolean(encSuffix);
+              const displayName = isEncrypted ? baseName.slice(0, -encSuffix.length) : baseName;
               const ext = path.posix.extname(displayName).toLowerCase().replace('.', '');
               merged.set(relPath, {
                 path: relPath,
@@ -1106,7 +1116,7 @@ async function startServer(): Promise<void> {
       upload.single('file')(req, res, (err: unknown) => {
         if (err instanceof multer.MulterError) {
           if (err.code === 'LIMIT_FILE_SIZE') {
-            res.status(413).json({error: 'File exceeds the 25 MB upload limit.'});
+            res.status(413).json({error: 'File exceeds the 30 MB upload limit.'});
             return;
           }
           res.status(400).json({error: err.message});
@@ -1134,11 +1144,16 @@ async function startServer(): Promise<void> {
       if (fs.existsSync(resolvedPath)) {
         const suffix = crypto.randomBytes(2).toString('hex');
         let nextName: string;
-        if (safeFileName.endsWith('.gitvault')) {
-          const inner = safeFileName.slice(0, -'.gitvault'.length);
+        const encSuffix = safeFileName.endsWith('.octostash')
+          ? '.octostash'
+          : safeFileName.endsWith('.gitvault')
+            ? '.gitvault'
+            : '';
+        if (encSuffix) {
+          const inner = safeFileName.slice(0, -encSuffix.length);
           const ext = path.posix.extname(inner);
           const stem = ext ? inner.slice(0, -ext.length) : inner;
-          nextName = `${stem}-${suffix}${ext}.gitvault`;
+          nextName = `${stem}-${suffix}${ext}${encSuffix}`;
         } else {
           const ext = path.posix.extname(safeFileName);
           const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
@@ -1295,6 +1310,126 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.patch('/api/files/rename', requireSession, async (req: AuthenticatedRequest, res) => {
+    const oldRelPath = req.body?.path;
+    const rawNewName = typeof req.body?.newName === 'string' ? req.body.newName.trim() : '';
+    const sha = typeof req.body?.sha === 'string' ? req.body.sha : '';
+
+    if (!isValidRelativeStoragePath(oldRelPath) || !rawNewName) {
+      res.status(400).json({error: 'Valid file path and new name are required.'});
+      return;
+    }
+
+    const oldBase = path.posix.basename(oldRelPath);
+    const encSuffix = oldBase.endsWith('.octostash')
+      ? '.octostash'
+      : oldBase.endsWith('.gitvault')
+        ? '.gitvault'
+        : '';
+    let cleanName = sanitizeFileName(rawNewName);
+    if (encSuffix && !cleanName.endsWith(encSuffix)) {
+      cleanName = `${cleanName}${encSuffix}`;
+    }
+
+    const dir = path.posix.dirname(oldRelPath);
+    const newRelPath = dir === '.' ? cleanName : `${dir}/${cleanName}`;
+
+    if (newRelPath === oldRelPath) {
+      res.json({ok: true, path: newRelPath, repoPath: `storage/${newRelPath}`});
+      return;
+    }
+
+    try {
+      const oldResolved = resolveInsideStorage(oldRelPath);
+      const newResolved = resolveInsideStorage(newRelPath);
+
+      if (fs.existsSync(newResolved)) {
+        res.status(409).json({error: `A file named "${cleanName}" already exists in this folder.`});
+        return;
+      }
+
+      let fileBuffer: Buffer | null = null;
+      const existsLocally = fs.existsSync(oldResolved);
+
+      if (existsLocally) {
+        fileBuffer = await fs.promises.readFile(oldResolved);
+      }
+
+      const token = req.session!.githubToken;
+      const repo = req.session!.repo;
+
+      if (!fileBuffer && token && repo) {
+        const oldRemotePath = `storage/${oldRelPath}`;
+        const ghRes = await githubFetch(
+          token,
+          `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(oldRemotePath)}?ref=${encodeURIComponent(repo.branch)}`,
+          {headers: {Accept: 'application/vnd.github.raw+json'}},
+        );
+        if (ghRes.ok) {
+          fileBuffer = Buffer.from(await ghRes.arrayBuffer());
+        }
+      }
+
+      if (!fileBuffer) {
+        res.status(404).json({error: 'Original file not found.'});
+        return;
+      }
+
+      if (existsLocally) {
+        await fs.promises.mkdir(path.dirname(newResolved), {recursive: true});
+        await fs.promises.rename(oldResolved, newResolved);
+      }
+
+      if (token && repo) {
+        const newRemoteCheck = await githubFetch(
+          token,
+          `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(`storage/${newRelPath}`)}?ref=${encodeURIComponent(repo.branch)}`,
+        );
+        if (newRemoteCheck.ok) {
+          if (existsLocally) {
+            await fs.promises.rename(newResolved, oldResolved).catch(() => undefined);
+          }
+          res.status(409).json({error: `A file named "${cleanName}" already exists on GitHub.`});
+          return;
+        }
+
+        await uploadBufferToGitHub(token, repo, newRelPath, fileBuffer, false);
+
+        const oldRemotePath = `storage/${oldRelPath}`;
+        let targetSha = /^[a-fA-F0-9]{40}$/.test(sha) ? sha : '';
+        if (!targetSha) {
+          const checkOld = await githubFetch(
+            token,
+            `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(oldRemotePath)}?ref=${encodeURIComponent(repo.branch)}`,
+          );
+          if (checkOld.ok) {
+            const meta = (await checkOld.json()) as {sha?: string};
+            targetSha = meta.sha || '';
+          }
+        }
+        if (targetSha) {
+          await githubFetch(
+            token,
+            `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(oldRemotePath)}`,
+            {
+              method: 'DELETE',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                message: `Rename ${oldBase} to ${cleanName} in storage/`,
+                sha: targetSha,
+                branch: repo.branch,
+              }),
+            },
+          );
+        }
+      }
+
+      res.json({ok: true, path: newRelPath, repoPath: `storage/${newRelPath}`});
+    } catch (err) {
+      res.status(500).json({error: err instanceof Error ? err.message : 'Rename failed'});
+    }
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');
 
@@ -1313,7 +1448,7 @@ async function startServer(): Promise<void> {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`GitVault server listening on http://0.0.0.0:${PORT}`);
+    console.log(`OctoStash server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
