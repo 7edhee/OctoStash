@@ -14,18 +14,20 @@ interface AdSlotProps {
   className?: string;
 }
 
+const DEFAULT_ADSENSE_CLIENT = 'ca-pub-4880181186821973';
 const VALID_CLIENT_RE = /^ca-pub-\d{10,20}$/;
 const VALID_SLOT_RE = /^\d{6,20}$/;
 
 function ensureAdSenseScript(clientId: string) {
   if (typeof document === 'undefined') return;
-  const existing = document.querySelector<HTMLScriptElement>('script[data-octostash-adsense="true"]');
+  const existing = document.querySelector<HTMLScriptElement>(
+    'script[src*="pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"]',
+  );
   if (existing) return;
 
   const script = document.createElement('script');
   script.async = true;
   script.crossOrigin = 'anonymous';
-  script.dataset.octostashAdsense = 'true';
   script.src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(clientId)}`;
   document.head.appendChild(script);
 }
@@ -38,7 +40,9 @@ export function AdSlot({
   className = '',
 }: AdSlotProps) {
   const pushedRef = useRef(false);
-  const rawClient = (import.meta.env.VITE_ADSENSE_CLIENT_ID as string | undefined)?.trim() || '';
+  const rawClient =
+    (import.meta.env.VITE_ADSENSE_CLIENT_ID as string | undefined)?.trim() ||
+    DEFAULT_ADSENSE_CLIENT;
   const rawSlot = slotId?.trim() || '';
 
   const clientId = VALID_CLIENT_RE.test(rawClient) ? rawClient : '';
@@ -90,13 +94,12 @@ export function AdSlot({
           <div className="space-y-0.5">
             <p className="text-xs font-medium text-zinc-700">{label}</p>
             <p className="text-xs text-zinc-500">
-              Reserved ad space — set{' '}
-              <span className="font-mono text-zinc-700">VITE_ADSENSE_CLIENT_ID</span> and{' '}
-              <span className="font-mono text-zinc-700">{slotEnvName}</span> in environment secrets to activate live ads.
+              Auto Ads script active (<span className="font-mono text-zinc-700">{clientId}</span>). Optional manual slot: set{' '}
+              <span className="font-mono text-zinc-700">{slotEnvName}</span> in environment secrets.
             </p>
           </div>
           <span className="text-[11px] font-mono text-zinc-400 whitespace-nowrap shrink-0">
-            AdSense Ready
+            AdSense Connected
           </span>
         </div>
       )}

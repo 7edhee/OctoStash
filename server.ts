@@ -566,14 +566,14 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/ads.txt', (_req, res) => {
-    const rawClient = process.env.VITE_ADSENSE_CLIENT_ID?.trim() || '';
+    const rawClient = process.env.VITE_ADSENSE_CLIENT_ID?.trim() || 'ca-pub-4880181186821973';
     const match = /^ca-pub-(\d{10,20})$/.exec(rawClient);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     if (match) {
       res.send(`google.com, pub-${match[1]}, DIRECT, f08c47fec0942fa0\n`);
       return;
     }
-    res.send('# Set VITE_ADSENSE_CLIENT_ID=ca-pub-XXXXXXXXXXXXXXXX in environment secrets to publish your Google AdSense ads.txt record.\n');
+    res.status(404).send('Not configured\n');
   });
 
   app.get('/api/status', (_req, res) => {
@@ -1611,6 +1611,19 @@ async function startServer(): Promise<void> {
 
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');
+  const spaPageRoutes = [
+    '/',
+    '/faq',
+    '/faq/',
+    '/howitworks',
+    '/howitworks/',
+    '/how-it-works',
+    '/how-it-works/',
+    '/privacypolicy',
+    '/privacypolicy/',
+    '/privacy-policy',
+    '/privacy-policy/',
+  ];
 
   if (!isProd) {
     const {createServer: createViteServer} = await import('vite');
@@ -1618,8 +1631,22 @@ async function startServer(): Promise<void> {
       server: {middlewareMode: true},
       appType: 'spa',
     });
+
+    app.get(spaPageRoutes, async (req, res, next) => {
+      try {
+        const rawHtml = await fs.promises.readFile(path.resolve(__dirname, 'index.html'), 'utf-8');
+        const html = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        res.status(200).set({'Content-Type': 'text/html; charset=utf-8'}).send(html);
+      } catch (err) {
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
+    app.get(spaPageRoutes, (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

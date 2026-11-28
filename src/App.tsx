@@ -28,9 +28,9 @@ import {
 import {AdSlot} from './components/AdSlot';
 import {ConnectPanel} from './components/ConnectPanel';
 import {FilePreviewModal} from './components/FilePreviewModal';
-import {FaqPage} from '../faq';
-import {HowItWorksPage} from '../howitworks';
-import {PrivacyPolicyPage} from '../privacypolicy';
+import {FaqPage} from '../faq/FaqPage';
+import {HowItWorksPage} from '../howitworks/HowItWorksPage';
+import {PrivacyPolicyPage} from '../privacypolicy/PrivacyPolicyPage';
 import {decryptVaultBytes, encryptFileForVault, formatBytes} from './lib/cryptoVault';
 import type {
   CommitItem,
