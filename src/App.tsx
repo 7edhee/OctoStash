@@ -25,6 +25,12 @@ import {
 } from 'lucide-react';
 import {ConnectPanel} from './components/ConnectPanel';
 import {FilePreviewModal} from './components/FilePreviewModal';
+import {
+  FaqSection,
+  HowItWorksSection,
+  PrivacyPolicySection,
+  StandaloneInfoView,
+} from './components/InfoSections';
 import {decryptVaultBytes, encryptFileForVault, formatBytes} from './lib/cryptoVault';
 import type {
   CommitItem,
@@ -36,6 +42,7 @@ import type {
 } from './types/vault';
 
 type ActiveSection = 'vault' | 'commits' | 'security';
+type InfoPage = 'how-it-works' | 'faq' | 'privacy';
 type FileFilter = 'all' | 'pdf' | 'encrypted' | 'other';
 
 export default function App() {
@@ -75,6 +82,7 @@ export default function App() {
 
   // Workspace navigation & folder
   const [activeSection, setActiveSection] = useState<ActiveSection>('vault');
+  const [infoPage, setInfoPage] = useState<InfoPage | null>(null);
   const [targetSubfolder, setTargetSubfolder] = useState('');
 
   // Files & commits
@@ -344,7 +352,23 @@ export default function App() {
     setVaultPassphrase('');
     setUploadTasks([]);
     setActiveSection('vault');
+    setInfoPage(null);
     void fetchStatus();
+  };
+
+  const scrollToLogin = () => {
+    loginSectionRef.current?.scrollIntoView({behavior: 'smooth'});
+    document.getElementById('login-token')?.focus();
+  };
+
+  const navigateToInfo = (page: InfoPage) => {
+    if (sessionToken) {
+      setInfoPage(page);
+      window.scrollTo({top: 0, behavior: 'smooth'});
+      return;
+    }
+    const target = document.getElementById(page);
+    target?.scrollIntoView({behavior: 'smooth'});
   };
 
   const handleSelectRepo = async (fullName: string) => {
@@ -743,7 +767,9 @@ export default function App() {
             href="#top"
             onClick={(e) => {
               e.preventDefault();
+              setInfoPage(null);
               setActiveSection('vault');
+              window.scrollTo({top: 0, behavior: 'smooth'});
             }}
             className="text-lg font-bold tracking-tight text-zinc-950 whitespace-nowrap shrink-0"
           >
@@ -754,9 +780,12 @@ export default function App() {
             <nav aria-label="Primary" className="hidden sm:flex items-center gap-6 text-sm font-medium">
               <button
                 type="button"
-                onClick={() => setActiveSection('vault')}
+                onClick={() => {
+                  setInfoPage(null);
+                  setActiveSection('vault');
+                }}
                 className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
-                  activeSection === 'vault'
+                  infoPage === null && activeSection === 'vault'
                     ? 'text-zinc-950 border-b border-zinc-950'
                     : 'text-zinc-500 hover:text-zinc-950'
                 }`}
@@ -765,9 +794,12 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveSection('commits')}
+                onClick={() => {
+                  setInfoPage(null);
+                  setActiveSection('commits');
+                }}
                 className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
-                  activeSection === 'commits'
+                  infoPage === null && activeSection === 'commits'
                     ? 'text-zinc-950 border-b border-zinc-950'
                     : 'text-zinc-500 hover:text-zinc-950'
                 }`}
@@ -776,23 +808,61 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveSection('security')}
+                onClick={() => {
+                  setInfoPage(null);
+                  setActiveSection('security');
+                }}
                 className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
-                  activeSection === 'security'
+                  infoPage === null && activeSection === 'security'
                     ? 'text-zinc-950 border-b border-zinc-950'
                     : 'text-zinc-500 hover:text-zinc-950'
                 }`}
               >
                 Encryption
               </button>
+              <button
+                type="button"
+                onClick={() => navigateToInfo('faq')}
+                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
+                  infoPage !== null
+                    ? 'text-zinc-950 border-b border-zinc-950'
+                    : 'text-zinc-500 hover:text-zinc-950'
+                }`}
+              >
+                FAQ
+              </button>
             </nav>
           ) : (
             <nav aria-label="Primary" className="hidden sm:flex items-center gap-6 text-sm font-medium text-zinc-600">
-              <a href="#workflow" className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0">
-                Storage
+              <a
+                href="#how-it-works"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateToInfo('how-it-works');
+                }}
+                className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0"
+              >
+                How It Works
               </a>
-              <a href="#encryption" className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0">
-                Encryption
+              <a
+                href="#faq"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateToInfo('faq');
+                }}
+                className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0"
+              >
+                FAQ
+              </a>
+              <a
+                href="#privacy"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateToInfo('privacy');
+                }}
+                className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0"
+              >
+                Privacy Policy
               </a>
             </nav>
           )}
@@ -802,7 +872,11 @@ export default function App() {
               <button
                 type="button"
                 disabled={!canUpload}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  setInfoPage(null);
+                  setActiveSection('vault');
+                  fileInputRef.current?.click();
+                }}
                 className="h-10 px-4 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
@@ -811,10 +885,7 @@ export default function App() {
             ) : (
               <button
                 type="button"
-                onClick={() => {
-                  loginSectionRef.current?.scrollIntoView({behavior: 'smooth'});
-                  document.getElementById('login-token')?.focus();
-                }}
+                onClick={scrollToLogin}
                 className="h-10 px-4 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Repo Login
@@ -826,56 +897,71 @@ export default function App() {
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-8 sm:py-10">
         {!sessionToken ? (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start pt-2">
-            <div className="lg:col-span-7 space-y-8">
-              <div className="space-y-4">
-                <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
-                  Minimal secure storage backed by any GitHub repository.
-                </h1>
-                <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
-                  Sign in with your own GitHub repository to upload files up to 30 MB, encrypt them in your browser with AES-256-GCM, and commit automatically into <span className="font-mono text-sm text-zinc-900">storage/</span>.
-                </p>
+          <div className="space-y-16 sm:space-y-24 pt-2">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
+              <div className="lg:col-span-7 space-y-8">
+                <div className="space-y-4">
+                  <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
+                    Minimal secure storage backed by any GitHub repository.
+                  </h1>
+                  <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
+                    Sign in with your own GitHub repository to upload files up to 30 MB, encrypt them in your browser with AES-256-GCM, and commit automatically into <span className="font-mono text-sm text-zinc-900">storage/</span>.
+                  </p>
+                </div>
+
+                <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
+                  <div className="py-5">
+                    <h2 className="text-sm font-semibold text-zinc-950">
+                      01. Connect Any GitHub Repository
+                    </h2>
+                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                      Anyone can sign in with their own repository and Personal Access Token (or GitHub OAuth) to keep their uploaded files isolated inside their own repository.
+                    </p>
+                  </div>
+                  <div id="encryption" className="py-5">
+                    <h2 className="text-sm font-semibold text-zinc-950">
+                      02. Any File Under 30 MB
+                    </h2>
+                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                      Drop PDFs, images, audio, video, archives, or code under 30 MB to commit them automatically into <span className="font-mono text-xs text-zinc-800">storage/</span> with inline preview and file renaming.
+                    </p>
+                  </div>
+                  <div className="py-5">
+                    <h2 className="text-sm font-semibold text-zinc-950">
+                      03. Client-Side AES-256-GCM Encryption
+                    </h2>
+                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                      Optionally encrypt files in your browser before upload as <span className="font-mono text-xs text-zinc-800">.octostash</span> archives so neither the server nor GitHub sees plaintext bytes.
+                    </p>
+                  </div>
+                </div>
               </div>
 
-              <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
-                <div className="py-5">
-                  <h2 className="text-sm font-semibold text-zinc-950">
-                    01. Connect Any GitHub Repository
-                  </h2>
-                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Anyone can sign in with their own repository and Personal Access Token (or GitHub OAuth) to keep their uploaded files isolated inside their own repository.
-                  </p>
-                </div>
-                <div id="encryption" className="py-5">
-                  <h2 className="text-sm font-semibold text-zinc-950">
-                    02. Any File Under 30 MB
-                  </h2>
-                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Drop PDFs, images, audio, video, archives, or code under 30 MB to commit them automatically into <span className="font-mono text-xs text-zinc-800">storage/</span> with inline preview and file renaming.
-                  </p>
-                </div>
-                <div className="py-5">
-                  <h2 className="text-sm font-semibold text-zinc-950">
-                    03. Client-Side AES-256-GCM Encryption
-                  </h2>
-                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Optionally encrypt files in your browser before upload as <span className="font-mono text-xs text-zinc-800">.octostash</span> archives so neither the server nor GitHub sees plaintext bytes.
-                  </p>
-                </div>
+              <div ref={loginSectionRef} className="lg:col-span-5">
+                <ConnectPanel
+                  status={vaultStatus}
+                  isSubmitting={isConnecting}
+                  error={authError}
+                  onRepoLogin={handleRepoLogin}
+                  onOAuthLogin={handleOAuthLogin}
+                  onLocalUnlock={handleLocalUnlock}
+                />
               </div>
             </div>
 
-            <div ref={loginSectionRef} className="lg:col-span-5">
-              <ConnectPanel
-                status={vaultStatus}
-                isSubmitting={isConnecting}
-                error={authError}
-                onRepoLogin={handleRepoLogin}
-                onOAuthLogin={handleOAuthLogin}
-                onLocalUnlock={handleLocalUnlock}
-              />
-            </div>
+            <HowItWorksSection
+              onPrimaryAction={scrollToLogin}
+              primaryActionLabel="Sign In & Connect Repo"
+            />
+            <FaqSection />
+            <PrivacyPolicySection />
           </div>
+        ) : infoPage ? (
+          <StandaloneInfoView
+            section={infoPage}
+            onBack={() => setInfoPage(null)}
+            onSwitchSection={(section) => setInfoPage(section)}
+          />
         ) : (
           <div className="space-y-6">
             {/* Mobile nav */}
@@ -1786,9 +1872,31 @@ export default function App() {
       </main>
 
       <footer className="border-t border-zinc-200 bg-white">
-        <div className="max-w-6xl mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
+        <div className="max-w-6xl mx-auto px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500">
           <span>OctoStash — GitHub repository file storage</span>
-          <span>Session-isolated · Web Crypto AES-256-GCM</span>
+          <nav aria-label="Footer" className="flex items-center gap-6">
+            <button
+              type="button"
+              onClick={() => navigateToInfo('how-it-works')}
+              className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              How It Works
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToInfo('faq')}
+              className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              FAQ
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToInfo('privacy')}
+              className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Privacy Policy
+            </button>
+          </nav>
         </div>
       </footer>
 
