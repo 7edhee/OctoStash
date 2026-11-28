@@ -32,6 +32,7 @@ import {FaqPage} from '../faq/FaqPage';
 import {HowItWorksPage} from '../howitworks/HowItWorksPage';
 import {PrivacyPolicyPage} from '../privacypolicy/PrivacyPolicyPage';
 import {decryptVaultBytes, encryptFileForVault, formatBytes} from './lib/cryptoVault';
+import {applyRouteSeo} from './lib/seo';
 import type {
   CommitItem,
   GitHubUser,
@@ -370,6 +371,10 @@ export default function App() {
     navigateTo('/');
     void fetchStatus();
   };
+
+  useEffect(() => {
+    applyRouteSeo(currentRoute);
+  }, [currentRoute]);
 
   useEffect(() => {
     const onPopState = () => {

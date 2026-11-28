@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
 import multer from 'multer';
+import {normalizeSeoRoute, OG_IMAGE_PATH, ROUTE_SEO} from './src/lib/seoData';
 
 dotenv.config();
 
@@ -574,6 +575,46 @@ async function startServer(): Promise<void> {
       return;
     }
     res.status(404).send('Not configured\n');
+  });
+
+  const getBaseUrl = (req: Request): string => {
+    const envUrl = process.env.APP_URL?.trim().replace(/\/+$/, '');
+    if (envUrl) return envUrl;
+    const host = req.get('host');
+    return host ? `${req.protocol}://${host}` : 'http://localhost:3000';
+  };
+
+  app.get('/robots.txt', (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(
+      [
+        'User-agent: *',
+        'Allow: /',
+        'Disallow: /api/',
+        'Disallow: /auth/',
+        `Sitemap: ${baseUrl}/sitemap.xml`,
+        '',
+      ].join('\n'),
+    );
+  });
+
+  app.get('/sitemap.xml', (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    const urls = [
+      {loc: `${baseUrl}/`, priority: '1.0', changefreq: 'weekly'},
+      {loc: `${baseUrl}/howitworks`, priority: '0.8', changefreq: 'monthly'},
+      {loc: `${baseUrl}/faq`, priority: '0.8', changefreq: 'monthly'},
+      {loc: `${baseUrl}/privacypolicy`, priority: '0.5', changefreq: 'yearly'},
+    ];
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls
+      .map(
+        (u) =>
+          `  <url>\n    <loc>${escapeHtml(u.loc)}</loc>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>`,
+      )
+      .join('\n')}\n</urlset>\n`;
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.send(xml);
   });
 
   app.get('/api/status', (_req, res) => {
@@ -1625,6 +1666,65 @@ async function startServer(): Promise<void> {
     '/privacy-policy/',
   ];
 
+  const injectSeoIntoHtml = (html: string, req: Request): string => {
+    const route = normalizeSeoRoute(req.path);
+    const meta = ROUTE_SEO[route];
+    const baseUrl = getBaseUrl(req);
+    const canonicalUrl = `${baseUrl}${route === '/' ? '/' : route}`;
+    const ogImageUrl = `${baseUrl}${OG_IMAGE_PATH}`;
+    const safeTitle = escapeHtml(meta.title);
+    const safeDesc = escapeHtml(meta.description);
+    const safeCanonical = escapeHtml(canonicalUrl);
+    const safeOgImage = escapeHtml(ogImageUrl);
+    const jsonLdString = JSON.stringify(meta.jsonLd(canonicalUrl, ogImageUrl)).replace(
+      /</g,
+      '\\u003c',
+    );
+
+    let out = html
+      .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
+      .replace(
+        /<meta\s+name="description"[\s\S]*?\/>/i,
+        `<meta name="description" content="${safeDesc}" />`,
+      )
+      .replace(
+        /<meta\s+property="og:title"[\s\S]*?\/>/i,
+        `<meta property="og:title" content="${safeTitle}" />`,
+      )
+      .replace(
+        /<meta\s+property="og:description"[\s\S]*?\/>/i,
+        `<meta property="og:description" content="${safeDesc}" />`,
+      )
+      .replace(
+        /<meta\s+property="og:image"[\s\S]*?\/>/i,
+        `<meta property="og:image" content="${safeOgImage}" />`,
+      )
+      .replace(
+        /<meta\s+name="twitter:title"[\s\S]*?\/>/i,
+        `<meta name="twitter:title" content="${safeTitle}" />`,
+      )
+      .replace(
+        /<meta\s+name="twitter:description"[\s\S]*?\/>/i,
+        `<meta name="twitter:description" content="${safeDesc}" />`,
+      )
+      .replace(
+        /<meta\s+name="twitter:image"[\s\S]*?\/>/i,
+        `<meta name="twitter:image" content="${safeOgImage}" />`,
+      )
+      .replace(
+        /<script id="octostash-jsonld" type="application\/ld\+json">[\s\S]*?<\/script>/i,
+        `<script id="octostash-jsonld" type="application/ld+json">${jsonLdString}</script>`,
+      );
+
+    if (!/<link\s+rel="canonical"/i.test(out)) {
+      out = out.replace(
+        /<\/head>/i,
+        `  <link rel="canonical" href="${safeCanonical}" />\n    <meta property="og:url" content="${safeCanonical}" />\n  </head>`,
+      );
+    }
+    return out;
+  };
+
   if (!isProd) {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
@@ -1635,7 +1735,8 @@ async function startServer(): Promise<void> {
     app.get(spaPageRoutes, async (req, res, next) => {
       try {
         const rawHtml = await fs.promises.readFile(path.resolve(__dirname, 'index.html'), 'utf-8');
-        const html = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        const html = injectSeoIntoHtml(transformed, req);
         res.status(200).set({'Content-Type': 'text/html; charset=utf-8'}).send(html);
       } catch (err) {
         next(err);
@@ -1644,13 +1745,18 @@ async function startServer(): Promise<void> {
 
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
-    app.get(spaPageRoutes, (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const sendProdHtml = async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const rawHtml = await fs.promises.readFile(path.join(distDir, 'index.html'), 'utf-8');
+        const html = injectSeoIntoHtml(rawHtml, req);
+        res.status(200).set({'Content-Type': 'text/html; charset=utf-8'}).send(html);
+      } catch (err) {
+        next(err);
+      }
+    };
+    app.get(spaPageRoutes, sendProdHtml);
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    app.get('*', sendProdHtml);
   }
 
   app.listen(PORT, '0.0.0.0', () => {
