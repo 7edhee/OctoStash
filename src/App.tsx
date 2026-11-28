@@ -1,5 +1,7 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {AnimatePresence, motion, useReducedMotion} from 'motion/react';
 import {
+  ArrowDown,
   Check,
   CloudUpload,
   Copy,
@@ -25,12 +27,9 @@ import {
 } from 'lucide-react';
 import {ConnectPanel} from './components/ConnectPanel';
 import {FilePreviewModal} from './components/FilePreviewModal';
-import {
-  FaqSection,
-  HowItWorksSection,
-  PrivacyPolicySection,
-  StandaloneInfoView,
-} from './components/InfoSections';
+import {FaqPage} from '../faq';
+import {HowItWorksPage} from '../howitworks';
+import {PrivacyPolicyPage} from '../privacypolicy';
 import {decryptVaultBytes, encryptFileForVault, formatBytes} from './lib/cryptoVault';
 import type {
   CommitItem,
@@ -42,8 +41,16 @@ import type {
 } from './types/vault';
 
 type ActiveSection = 'vault' | 'commits' | 'security';
-type InfoPage = 'how-it-works' | 'faq' | 'privacy';
+type RoutePath = '/' | '/faq' | '/howitworks' | '/privacypolicy';
 type FileFilter = 'all' | 'pdf' | 'encrypted' | 'other';
+
+function resolveRoute(pathname: string): RoutePath {
+  const normalized = pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  if (normalized === '/faq') return '/faq';
+  if (normalized === '/howitworks' || normalized === '/how-it-works') return '/howitworks';
+  if (normalized === '/privacypolicy' || normalized === '/privacy-policy') return '/privacypolicy';
+  return '/';
+}
 
 export default function App() {
   // Ephemeral session token held strictly in React memory (never localStorage/sessionStorage)
@@ -80,9 +87,11 @@ export default function App() {
   const [linkError, setLinkError] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
 
-  // Workspace navigation & folder
+  // Workspace navigation & root route
   const [activeSection, setActiveSection] = useState<ActiveSection>('vault');
-  const [infoPage, setInfoPage] = useState<InfoPage | null>(null);
+  const [currentRoute, setCurrentRoute] = useState<RoutePath>(() =>
+    resolveRoute(window.location.pathname),
+  );
   const [targetSubfolder, setTargetSubfolder] = useState('');
 
   // Files & commits
@@ -101,11 +110,15 @@ export default function App() {
   const [copiedPassphrase, setCopiedPassphrase] = useState(false);
 
   // Drag & drop + upload queue
+  const [isWindowDragging, setIsWindowDragging] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([]);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dropzoneRef = useRef<HTMLDivElement | null>(null);
+  const windowDragDepthRef = useRef(0);
   const loginSectionRef = useRef<HTMLDivElement | null>(null);
+  const prefersReducedMotion = useReducedMotion();
 
   // Preview, inline rename & inline delete confirmation
   const [previewFile, setPreviewFile] = useState<VaultFile | null>(null);
@@ -352,23 +365,37 @@ export default function App() {
     setVaultPassphrase('');
     setUploadTasks([]);
     setActiveSection('vault');
-    setInfoPage(null);
+    navigateTo('/');
     void fetchStatus();
   };
 
-  const scrollToLogin = () => {
-    loginSectionRef.current?.scrollIntoView({behavior: 'smooth'});
-    document.getElementById('login-token')?.focus();
-  };
+  useEffect(() => {
+    const onPopState = () => {
+      setCurrentRoute(resolveRoute(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
-  const navigateToInfo = (page: InfoPage) => {
-    if (sessionToken) {
-      setInfoPage(page);
-      window.scrollTo({top: 0, behavior: 'smooth'});
+  const navigateTo = useCallback((route: RoutePath) => {
+    if (window.location.pathname !== route) {
+      window.history.pushState(null, '', route);
+    }
+    setCurrentRoute(route);
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  }, []);
+
+  const scrollToLogin = () => {
+    if (currentRoute !== '/') {
+      navigateTo('/');
+      setTimeout(() => {
+        loginSectionRef.current?.scrollIntoView({behavior: 'smooth'});
+        document.getElementById('login-token')?.focus();
+      }, 60);
       return;
     }
-    const target = document.getElementById(page);
-    target?.scrollIntoView({behavior: 'smooth'});
+    loginSectionRef.current?.scrollIntoView({behavior: 'smooth'});
+    document.getElementById('login-token')?.focus();
   };
 
   const handleSelectRepo = async (fullName: string) => {
@@ -542,8 +569,8 @@ export default function App() {
         setUploadNotice(`Skipped empty file "${file.name}".`);
         continue;
       }
-      if (file.size > 30 * 1024 * 1024) {
-        setUploadNotice(`"${file.name}" exceeds the 30 MB upload limit.`);
+      if (file.size > 25 * 1024 * 1024) {
+        setUploadNotice(`"${file.name}" exceeds the 25 MB upload limit.`);
         continue;
       }
 
@@ -757,6 +784,83 @@ export default function App() {
   }, [files]);
 
   const canUpload = sessionMode === 'local' || Boolean(activeRepo);
+  const processUploadFilesRef = useRef(processUploadFiles);
+  processUploadFilesRef.current = processUploadFiles;
+
+  useEffect(() => {
+    const canAcceptWindowDrag =
+      Boolean(sessionToken) && currentRoute === '/' && activeSection === 'vault' && canUpload;
+
+    if (!canAcceptWindowDrag) {
+      windowDragDepthRef.current = 0;
+      setIsWindowDragging(false);
+      setIsDragging(false);
+      return;
+    }
+
+    const hasDraggedFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
+    const resetDragState = () => {
+      windowDragDepthRef.current = 0;
+      setIsWindowDragging(false);
+      setIsDragging(false);
+    };
+
+    const handleWindowDragEnter = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) return;
+      windowDragDepthRef.current += 1;
+      setIsWindowDragging(true);
+    };
+
+    const handleWindowDragOver = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+      setIsWindowDragging(true);
+    };
+
+    const handleWindowDragLeave = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) return;
+      windowDragDepthRef.current = Math.max(0, windowDragDepthRef.current - 1);
+      if (windowDragDepthRef.current === 0) {
+        setIsWindowDragging(false);
+        setIsDragging(false);
+      }
+    };
+
+    const handleWindowDrop = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) {
+        resetDragState();
+        return;
+      }
+      e.preventDefault();
+      resetDragState();
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        void processUploadFilesRef.current(e.dataTransfer.files);
+      }
+    };
+
+    window.addEventListener('dragenter', handleWindowDragEnter);
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('dragleave', handleWindowDragLeave);
+    window.addEventListener('drop', handleWindowDrop);
+    window.addEventListener('dragend', resetDragState);
+    window.addEventListener('blur', resetDragState);
+
+    return () => {
+      window.removeEventListener('dragenter', handleWindowDragEnter);
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('dragleave', handleWindowDragLeave);
+      window.removeEventListener('drop', handleWindowDrop);
+      window.removeEventListener('dragend', resetDragState);
+      window.removeEventListener('blur', resetDragState);
+    };
+  }, [sessionToken, currentRoute, activeSection, canUpload]);
+
+  const dragStage = isDragging ? 'hover' : isWindowDragging ? 'window' : 'idle';
 
   return (
     <div className="min-h-screen flex flex-col bg-zinc-50 text-zinc-950">
@@ -764,12 +868,11 @@ export default function App() {
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-zinc-200">
         <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
           <a
-            href="#top"
+            href="/"
             onClick={(e) => {
               e.preventDefault();
-              setInfoPage(null);
               setActiveSection('vault');
-              window.scrollTo({top: 0, behavior: 'smooth'});
+              navigateTo('/');
             }}
             className="text-lg font-bold tracking-tight text-zinc-950 whitespace-nowrap shrink-0"
           >
@@ -781,11 +884,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setInfoPage(null);
                   setActiveSection('vault');
+                  navigateTo('/');
                 }}
                 className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
-                  infoPage === null && activeSection === 'vault'
+                  currentRoute === '/' && activeSection === 'vault'
                     ? 'text-zinc-950 border-b border-zinc-950'
                     : 'text-zinc-500 hover:text-zinc-950'
                 }`}
@@ -795,11 +898,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setInfoPage(null);
                   setActiveSection('commits');
+                  navigateTo('/');
                 }}
                 className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
-                  infoPage === null && activeSection === 'commits'
+                  currentRoute === '/' && activeSection === 'commits'
                     ? 'text-zinc-950 border-b border-zinc-950'
                     : 'text-zinc-500 hover:text-zinc-950'
                 }`}
@@ -809,58 +912,73 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setInfoPage(null);
                   setActiveSection('security');
+                  navigateTo('/');
                 }}
                 className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
-                  infoPage === null && activeSection === 'security'
+                  currentRoute === '/' && activeSection === 'security'
                     ? 'text-zinc-950 border-b border-zinc-950'
                     : 'text-zinc-500 hover:text-zinc-950'
                 }`}
               >
                 Encryption
               </button>
-              <button
-                type="button"
-                onClick={() => navigateToInfo('faq')}
-                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer ${
-                  infoPage !== null
+              <a
+                href="/faq"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateTo('/faq');
+                }}
+                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                  currentRoute === '/faq'
                     ? 'text-zinc-950 border-b border-zinc-950'
                     : 'text-zinc-500 hover:text-zinc-950'
                 }`}
               >
                 FAQ
-              </button>
+              </a>
             </nav>
           ) : (
-            <nav aria-label="Primary" className="hidden sm:flex items-center gap-6 text-sm font-medium text-zinc-600">
+            <nav aria-label="Primary" className="hidden sm:flex items-center gap-6 text-sm font-medium">
               <a
-                href="#how-it-works"
+                href="/howitworks"
                 onClick={(e) => {
                   e.preventDefault();
-                  navigateToInfo('how-it-works');
+                  navigateTo('/howitworks');
                 }}
-                className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0"
+                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                  currentRoute === '/howitworks'
+                    ? 'text-zinc-950 border-b border-zinc-950'
+                    : 'text-zinc-600 hover:text-zinc-950'
+                }`}
               >
                 How It Works
               </a>
               <a
-                href="#faq"
+                href="/faq"
                 onClick={(e) => {
                   e.preventDefault();
-                  navigateToInfo('faq');
+                  navigateTo('/faq');
                 }}
-                className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0"
+                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                  currentRoute === '/faq'
+                    ? 'text-zinc-950 border-b border-zinc-950'
+                    : 'text-zinc-600 hover:text-zinc-950'
+                }`}
               >
                 FAQ
               </a>
               <a
-                href="#privacy"
+                href="/privacypolicy"
                 onClick={(e) => {
                   e.preventDefault();
-                  navigateToInfo('privacy');
+                  navigateTo('/privacypolicy');
                 }}
-                className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0"
+                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                  currentRoute === '/privacypolicy'
+                    ? 'text-zinc-950 border-b border-zinc-950'
+                    : 'text-zinc-600 hover:text-zinc-950'
+                }`}
               >
                 Privacy Policy
               </a>
@@ -873,9 +991,9 @@ export default function App() {
                 type="button"
                 disabled={!canUpload}
                 onClick={() => {
-                  setInfoPage(null);
                   setActiveSection('vault');
-                  fileInputRef.current?.click();
+                  navigateTo('/');
+                  setTimeout(() => fileInputRef.current?.click(), 40);
                 }}
                 className="h-10 px-4 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -896,72 +1014,72 @@ export default function App() {
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-8 sm:py-10">
-        {!sessionToken ? (
-          <div className="space-y-16 sm:space-y-24 pt-2">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
-              <div className="lg:col-span-7 space-y-8">
-                <div className="space-y-4">
-                  <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
-                    Minimal secure storage backed by any GitHub repository.
-                  </h1>
-                  <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
-                    Sign in with your own GitHub repository to upload files up to 30 MB, encrypt them in your browser with AES-256-GCM, and commit automatically into <span className="font-mono text-sm text-zinc-900">storage/</span>.
-                  </p>
-                </div>
-
-                <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
-                  <div className="py-5">
-                    <h2 className="text-sm font-semibold text-zinc-950">
-                      01. Connect Any GitHub Repository
-                    </h2>
-                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                      Anyone can sign in with their own repository and Personal Access Token (or GitHub OAuth) to keep their uploaded files isolated inside their own repository.
-                    </p>
-                  </div>
-                  <div id="encryption" className="py-5">
-                    <h2 className="text-sm font-semibold text-zinc-950">
-                      02. Any File Under 30 MB
-                    </h2>
-                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                      Drop PDFs, images, audio, video, archives, or code under 30 MB to commit them automatically into <span className="font-mono text-xs text-zinc-800">storage/</span> with inline preview and file renaming.
-                    </p>
-                  </div>
-                  <div className="py-5">
-                    <h2 className="text-sm font-semibold text-zinc-950">
-                      03. Client-Side AES-256-GCM Encryption
-                    </h2>
-                    <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                      Optionally encrypt files in your browser before upload as <span className="font-mono text-xs text-zinc-800">.octostash</span> archives so neither the server nor GitHub sees plaintext bytes.
-                    </p>
-                  </div>
-                </div>
+        {currentRoute === '/howitworks' ? (
+          <HowItWorksPage
+            onBack={() => navigateTo('/')}
+            backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
+          />
+        ) : currentRoute === '/faq' ? (
+          <FaqPage
+            onBack={() => navigateTo('/')}
+            backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
+          />
+        ) : currentRoute === '/privacypolicy' ? (
+          <PrivacyPolicyPage
+            onBack={() => navigateTo('/')}
+            backLabel={sessionToken ? 'Back to Storage Files' : 'Back to Repo Login'}
+          />
+        ) : !sessionToken ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start pt-2">
+            <div className="lg:col-span-7 space-y-8">
+              <div className="space-y-4">
+                <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
+                  Minimal secure storage backed by any GitHub repository.
+                </h1>
+                <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
+                  Sign in with your own GitHub repository to upload files up to 25 MB, encrypt them in your browser with AES-256-GCM, and commit automatically into <span className="font-mono text-sm text-zinc-900">storage/</span>.
+                </p>
               </div>
 
-              <div ref={loginSectionRef} className="lg:col-span-5">
-                <ConnectPanel
-                  status={vaultStatus}
-                  isSubmitting={isConnecting}
-                  error={authError}
-                  onRepoLogin={handleRepoLogin}
-                  onOAuthLogin={handleOAuthLogin}
-                  onLocalUnlock={handleLocalUnlock}
-                />
+              <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
+                <div className="py-5">
+                  <h2 className="text-sm font-semibold text-zinc-950">
+                    01. Connect Any GitHub Repository
+                  </h2>
+                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                    Anyone can sign in with their own repository and Personal Access Token (or GitHub OAuth) to keep their uploaded files isolated inside their own repository.
+                  </p>
+                </div>
+                <div id="encryption" className="py-5">
+                  <h2 className="text-sm font-semibold text-zinc-950">
+                    02. Any File Under 25 MB
+                  </h2>
+                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                    Drop PDFs, images, audio, video, archives, or code under 25 MB to commit them automatically into <span className="font-mono text-xs text-zinc-800">storage/</span> with inline preview and file renaming.
+                  </p>
+                </div>
+                <div className="py-5">
+                  <h2 className="text-sm font-semibold text-zinc-950">
+                    03. Client-Side AES-256-GCM Encryption
+                  </h2>
+                  <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
+                    Optionally encrypt files in your browser before upload as <span className="font-mono text-xs text-zinc-800">.octostash</span> archives so neither the server nor GitHub sees plaintext bytes.
+                  </p>
+                </div>
               </div>
             </div>
 
-            <HowItWorksSection
-              onPrimaryAction={scrollToLogin}
-              primaryActionLabel="Sign In & Connect Repo"
-            />
-            <FaqSection />
-            <PrivacyPolicySection />
+            <div ref={loginSectionRef} className="lg:col-span-5">
+              <ConnectPanel
+                status={vaultStatus}
+                isSubmitting={isConnecting}
+                error={authError}
+                onRepoLogin={handleRepoLogin}
+                onOAuthLogin={handleOAuthLogin}
+                onLocalUnlock={handleLocalUnlock}
+              />
+            </div>
           </div>
-        ) : infoPage ? (
-          <StandaloneInfoView
-            section={infoPage}
-            onBack={() => setInfoPage(null)}
-            onSwitchSection={(section) => setInfoPage(section)}
-          />
         ) : (
           <div className="space-y-6">
             {/* Mobile nav */}
@@ -1307,9 +1425,18 @@ export default function App() {
               <>
                 {/* Focal Anchor: Dropzone */}
                 <section aria-label="Upload files">
-                  <div
+                  <motion.div
+                    ref={dropzoneRef}
                     role="button"
                     tabIndex={0}
+                    animate={
+                      prefersReducedMotion
+                        ? undefined
+                        : {
+                            scale: dragStage === 'hover' ? 1.01 : dragStage === 'window' ? 1.005 : 1,
+                          }
+                    }
+                    transition={{duration: 0.18, ease: [0.16, 1, 0.3, 1]}}
                     onClick={() => {
                       if (canUpload) fileInputRef.current?.click();
                     }}
@@ -1319,38 +1446,118 @@ export default function App() {
                         fileInputRef.current?.click();
                       }
                     }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setIsDragging(true);
+                    onDragEnter={(e) => {
+                      if (canUpload && Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+                        e.preventDefault();
+                        setIsDragging(true);
+                      }
                     }}
-                    onDragLeave={() => setIsDragging(false)}
+                    onDragOver={(e) => {
+                      if (canUpload && Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+                        e.preventDefault();
+                        setIsDragging(true);
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setIsDragging(false);
+                      }
+                    }}
                     onDrop={(e) => {
                       e.preventDefault();
+                      e.stopPropagation();
+                      windowDragDepthRef.current = 0;
                       setIsDragging(false);
+                      setIsWindowDragging(false);
                       if (canUpload && e.dataTransfer.files.length > 0) {
                         void processUploadFiles(e.dataTransfer.files);
                       }
                     }}
-                    className={`rounded-xl border border-dashed p-8 sm:p-10 text-center transition-colors cursor-pointer ${
-                      isDragging
-                        ? 'border-zinc-950 bg-zinc-100'
-                        : 'border-zinc-300 bg-white hover:border-zinc-500'
+                    className={`relative overflow-hidden rounded-xl border border-dashed p-8 sm:p-10 text-center transition-colors duration-150 cursor-pointer ${
+                      dragStage === 'hover'
+                        ? 'border-zinc-950 bg-zinc-100 shadow-sm'
+                        : dragStage === 'window'
+                          ? 'border-zinc-900 bg-zinc-50 shadow-sm'
+                          : 'border-zinc-300 bg-white hover:border-zinc-500'
                     } ${!canUpload ? 'opacity-60 pointer-events-none' : ''}`}
                   >
-                    <Upload className="w-6 h-6 text-zinc-700 mx-auto mb-3" aria-hidden="true" />
-                    <p className="text-sm font-semibold text-zinc-950">
-                      {canUpload
-                        ? 'Drop any files here (PDFs, images, archives, documents) to store in your repo'
-                        : 'Select or create a repository above to start uploading'}
-                    </p>
+                    <AnimatePresence>
+                      {dragStage !== 'idle' && (
+                        <motion.div
+                          key="drag-brackets"
+                          aria-hidden="true"
+                          initial={prefersReducedMotion ? {opacity: 1} : {opacity: 0, scale: 0.96}}
+                          animate={{opacity: 1, scale: 1}}
+                          exit={prefersReducedMotion ? {opacity: 0} : {opacity: 0, scale: 0.96}}
+                          transition={{duration: 0.16, ease: [0.16, 1, 0.3, 1]}}
+                          className="pointer-events-none absolute inset-3"
+                        >
+                          <span className="absolute top-0 left-0 w-3.5 h-3.5 border-t-2 border-l-2 border-zinc-950 rounded-tl-sm" />
+                          <span className="absolute top-0 right-0 w-3.5 h-3.5 border-t-2 border-r-2 border-zinc-950 rounded-tr-sm" />
+                          <span className="absolute bottom-0 left-0 w-3.5 h-3.5 border-b-2 border-l-2 border-zinc-950 rounded-bl-sm" />
+                          <span className="absolute bottom-0 right-0 w-3.5 h-3.5 border-b-2 border-r-2 border-zinc-950 rounded-br-sm" />
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    <motion.div
+                      animate={
+                        prefersReducedMotion
+                          ? undefined
+                          : dragStage === 'hover'
+                            ? {scale: 1.08, y: 2}
+                            : dragStage === 'window'
+                              ? {scale: 1.04, y: [0, -5, 0]}
+                              : {scale: 1, y: 0}
+                      }
+                      transition={
+                        dragStage === 'window' && !prefersReducedMotion
+                          ? {
+                              y: {repeat: Infinity, duration: 1.1, ease: 'easeInOut'},
+                              scale: {duration: 0.16, ease: [0.16, 1, 0.3, 1]},
+                            }
+                          : {duration: 0.16, ease: [0.16, 1, 0.3, 1]}
+                      }
+                      className={`w-11 h-11 rounded-xl mx-auto mb-3 flex items-center justify-center transition-colors duration-150 ${
+                        dragStage === 'idle'
+                          ? 'bg-zinc-100 text-zinc-700'
+                          : 'bg-zinc-950 text-white'
+                      }`}
+                    >
+                      {dragStage === 'idle' ? (
+                        <Upload className="w-5 h-5" aria-hidden="true" />
+                      ) : (
+                        <ArrowDown className="w-5 h-5" aria-hidden="true" />
+                      )}
+                    </motion.div>
+
+                    <AnimatePresence mode="wait">
+                      <motion.p
+                        key={dragStage}
+                        initial={prefersReducedMotion ? {opacity: 1} : {opacity: 0, y: 4}}
+                        animate={{opacity: 1, y: 0}}
+                        exit={prefersReducedMotion ? {opacity: 0} : {opacity: 0, y: -4}}
+                        transition={{duration: 0.14, ease: [0.16, 1, 0.3, 1]}}
+                        className="text-sm font-semibold text-zinc-950"
+                      >
+                        {!canUpload
+                          ? 'Select or create a repository above to start uploading'
+                          : dragStage === 'hover'
+                            ? 'Release to upload directly into storage/'
+                            : dragStage === 'window'
+                              ? 'File detected — drag here and release to upload'
+                              : 'Drop any files here (PDFs, images, archives, documents) to store in your repo'}
+                      </motion.p>
+                    </AnimatePresence>
+
                     <p className="text-xs text-zinc-500 mt-1.5 font-mono">
                       storage/{targetSubfolder ? `${targetSubfolder}/` : ''} ·{' '}
                       {activeRepo
                         ? `${activeRepo.fullName} (${activeRepo.branch})`
                         : 'Local repo storage'}{' '}
-                      · {encryptionEnabled ? 'AES-256-GCM Encrypted' : 'Direct'} · Any file under 30 MB
+                      · {encryptionEnabled ? 'AES-256-GCM Encrypted' : 'Direct'} · Any file under 25 MB
                     </p>
-                  </div>
+                  </motion.div>
 
                   {uploadNotice && (
                     <div
@@ -1513,7 +1720,7 @@ export default function App() {
                         </p>
                         <p className="text-xs text-zinc-500 max-w-sm mx-auto">
                           {files.length === 0
-                            ? 'Drop any file under 30 MB above to commit it directly into storage/.'
+                            ? 'Drop any file under 25 MB above to commit it directly into storage/.'
                             : 'Clear your search query or switch back to All files.'}
                         </p>
                         {files.length === 0 && canUpload && (
@@ -1859,9 +2066,9 @@ export default function App() {
                     </li>
                     <li className="py-3">
                       <span className="font-medium text-zinc-900 block">
-                        30 MB Bound &amp; Path Sanitization
+                        25 MB Bound &amp; Path Sanitization
                       </span>
-                      Filenames and paths are strictly validated under <span className="font-mono">storage/</span> and bounded to 30 MB per file.
+                      Filenames and paths are strictly validated under <span className="font-mono">storage/</span> and bounded to 25 MB per file.
                     </li>
                   </ul>
                 </div>
@@ -1873,29 +2080,50 @@ export default function App() {
 
       <footer className="border-t border-zinc-200 bg-white">
         <div className="max-w-6xl mx-auto px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500">
-          <span>OctoStash — GitHub repository file storage</span>
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+            <span>OctoStash — GitHub repository file storage</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Made by <span className="font-medium text-zinc-700">7edhee</span>
+            </span>
+          </div>
           <nav aria-label="Footer" className="flex items-center gap-6">
-            <button
-              type="button"
-              onClick={() => navigateToInfo('how-it-works')}
-              className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            <a
+              href="/howitworks"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateTo('/howitworks');
+              }}
+              className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
+                currentRoute === '/howitworks' ? 'text-zinc-950 font-medium' : ''
+              }`}
             >
               How It Works
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateToInfo('faq')}
-              className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            </a>
+            <a
+              href="/faq"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateTo('/faq');
+              }}
+              className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
+                currentRoute === '/faq' ? 'text-zinc-950 font-medium' : ''
+              }`}
             >
               FAQ
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateToInfo('privacy')}
-              className="hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            </a>
+            <a
+              href="/privacypolicy"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateTo('/privacypolicy');
+              }}
+              className={`hover:text-zinc-950 transition-colors whitespace-nowrap shrink-0 ${
+                currentRoute === '/privacypolicy' ? 'text-zinc-950 font-medium' : ''
+              }`}
             >
               Privacy Policy
-            </button>
+            </a>
           </nav>
         </div>
       </footer>

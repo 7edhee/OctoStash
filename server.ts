@@ -16,7 +16,7 @@ const PORT = 3000;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const EXCHANGE_TTL_MS = 60 * 1000; // 60 seconds
-const MAX_UPLOAD_BYTES = 30 * 1024 * 1024 + 64 * 1024; // 30 MB + encryption header headroom
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024 + 64 * 1024; // 25 MB + encryption header headroom
 
 const STORAGE_DIR = path.resolve(__dirname, 'storage');
 const AUTH_STATE_FILE = path.resolve(__dirname, '.vault-auth.json');
@@ -1242,7 +1242,7 @@ async function startServer(): Promise<void> {
       upload.single('file')(req, res, (err: unknown) => {
         if (err instanceof multer.MulterError) {
           if (err.code === 'LIMIT_FILE_SIZE') {
-            res.status(413).json({error: 'File exceeds the 30 MB upload limit.'});
+            res.status(413).json({error: 'File exceeds the 25 MB upload limit.'});
             return;
           }
           res.status(400).json({error: err.message});
