@@ -11,6 +11,7 @@ import {
   FileLock2,
   FileText,
   FolderGit2,
+  FolderPlus,
   KeyRound,
   Lock,
   LockOpen,
@@ -40,6 +41,7 @@ type FileFilter = 'all' | 'pdf' | 'encrypted' | 'other';
 export default function App() {
   // Ephemeral session token held strictly in React memory (never localStorage/sessionStorage)
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [sessionMode, setSessionMode] = useState<'github' | 'local'>('github');
   const [vaultStatus, setVaultStatus] = useState<VaultStatus>({
     requiresClaim: true,
     oauthConfigured: false,
@@ -47,13 +49,22 @@ export default function App() {
     repo: null,
     githubTokenConfigured: false,
   });
-  const [isUnlocking, setIsUnlocking] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // GitHub sync state for the current repo
+  // Connected GitHub user & repos
   const [githubConnected, setGithubConnected] = useState(false);
   const [githubUser, setGithubUser] = useState<GitHubUser | null>(null);
+  const [repos, setRepos] = useState<RepoTarget[]>([]);
   const [activeRepo, setActiveRepo] = useState<RepoTarget | null>(null);
+
+  // Create new private repo (GitHub login mode)
+  const [showNewRepoForm, setShowNewRepoForm] = useState(false);
+  const [newRepoName, setNewRepoName] = useState('octostash-storage');
+  const [newRepoPrivate, setNewRepoPrivate] = useState(true);
+  const [creatingRepo, setCreatingRepo] = useState(false);
+
+  // Link GitHub Sync drawer (Local vault mode)
   const [showGitHubDrawer, setShowGitHubDrawer] = useState(false);
   const [linkRepoInput, setLinkRepoInput] = useState('');
   const [linkTokenInput, setLinkTokenInput] = useState('');
@@ -86,7 +97,7 @@ export default function App() {
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([]);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const unlockSectionRef = useRef<HTMLDivElement | null>(null);
+  const loginSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Preview, inline rename & inline delete confirmation
   const [previewFile, setPreviewFile] = useState<VaultFile | null>(null);
@@ -106,7 +117,7 @@ export default function App() {
         setLinkRepoInput(data.repo.fullName);
       }
     } catch {
-      // Ignore transient network errors on initial poll
+      // Ignore transient network errors
     }
   }, [linkRepoInput]);
 
@@ -114,41 +125,44 @@ export default function App() {
     void fetchStatus();
   }, [fetchStatus]);
 
-  const loadFiles = useCallback(async (tokenOverride?: string) => {
-    const token = tokenOverride ?? sessionToken;
-    if (!token) return;
-    setLoadingFiles(true);
-    setFilesError(null);
-    try {
-      const res = await fetch('/api/files', {
-        headers: {Authorization: `Bearer ${token}`},
-      });
-      const data = (await res.json()) as {
-        files?: VaultFile[];
-        commits?: CommitItem[];
-        githubConnected?: boolean;
-        repo?: RepoTarget | null;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not load stored files.');
+  const loadFiles = useCallback(
+    async (tokenOverride?: string) => {
+      const token = tokenOverride ?? sessionToken;
+      if (!token) return;
+      setLoadingFiles(true);
+      setFilesError(null);
+      try {
+        const res = await fetch('/api/files', {
+          headers: {Authorization: `Bearer ${token}`},
+        });
+        const data = (await res.json()) as {
+          files?: VaultFile[];
+          commits?: CommitItem[];
+          githubConnected?: boolean;
+          repo?: RepoTarget | null;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not load stored files.');
+        }
+        setFiles(data.files || []);
+        setCommits(data.commits || []);
+        if (typeof data.githubConnected === 'boolean') {
+          setGithubConnected(data.githubConnected);
+        }
+        if (data.repo !== undefined) {
+          setActiveRepo(data.repo);
+        }
+      } catch (err) {
+        setFilesError(err instanceof Error ? err.message : 'Failed to load repository storage.');
+      } finally {
+        setLoadingFiles(false);
       }
-      setFiles(data.files || []);
-      setCommits(data.commits || []);
-      if (typeof data.githubConnected === 'boolean') {
-        setGithubConnected(data.githubConnected);
-      }
-      if (data.repo !== undefined) {
-        setActiveRepo(data.repo);
-      }
-    } catch (err) {
-      setFilesError(err instanceof Error ? err.message : 'Failed to load repository storage.');
-    } finally {
-      setLoadingFiles(false);
-    }
-  }, [sessionToken]);
+    },
+    [sessionToken],
+  );
 
-  // Listen for OAuth popup postMessage when linking GitHub sync
+  // Listen for OAuth popup postMessage (works for both initial Repo Login and linking in local mode)
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
       const origin = event.origin;
@@ -161,46 +175,57 @@ export default function App() {
       }
 
       if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        setIsConnecting(false);
         setLinkingGitHub(false);
-        setLinkError(String(event.data.error || 'GitHub authorization cancelled.'));
+        const msg = String(event.data.error || 'GitHub authorization cancelled.');
+        setAuthError(msg);
+        setLinkError(msg);
         return;
       }
 
-      if (
-        event.data?.type === 'OAUTH_AUTH_SUCCESS' &&
-        typeof event.data.exchangeCode === 'string' &&
-        sessionToken
-      ) {
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && typeof event.data.exchangeCode === 'string') {
         try {
-          const res = await fetch('/api/github/exchange', {
+          const headers: Record<string, string> = {'Content-Type': 'application/json'};
+          if (sessionToken) {
+            headers.Authorization = `Bearer ${sessionToken}`;
+          }
+          const res = await fetch('/api/auth/github/exchange', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken}`,
-            },
+            headers,
             body: JSON.stringify({
               exchangeCode: event.data.exchangeCode,
               repo: linkRepoInput.trim() || undefined,
             }),
           });
           const data = (await res.json()) as {
+            sessionToken?: string;
+            mode?: 'github' | 'local';
             githubConnected?: boolean;
             githubUser?: GitHubUser | null;
             repo?: RepoTarget | null;
+            repos?: RepoTarget[];
             error?: string;
           };
-          if (!res.ok) {
-            throw new Error(data.error || 'Could not attach GitHub authorization.');
+          if (!res.ok || !data.sessionToken) {
+            throw new Error(data.error || 'Could not complete GitHub login.');
           }
+
+          setSessionToken(data.sessionToken);
+          setSessionMode(data.mode || 'github');
           setGithubConnected(Boolean(data.githubConnected));
           setGithubUser(data.githubUser ?? null);
           setActiveRepo(data.repo ?? null);
+          setRepos(data.repos || (data.repo ? [data.repo] : []));
           setShowGitHubDrawer(false);
+          setAuthError(null);
           setLinkError(null);
-          await loadFiles();
+          await loadFiles(data.sessionToken);
         } catch (err) {
-          setLinkError(err instanceof Error ? err.message : 'GitHub connection failed.');
+          const msg = err instanceof Error ? err.message : 'GitHub connection failed.';
+          setAuthError(msg);
+          setLinkError(msg);
         } finally {
+          setIsConnecting(false);
           setLinkingGitHub(false);
         }
       }
@@ -210,8 +235,62 @@ export default function App() {
     return () => window.removeEventListener('message', handleMessage);
   }, [sessionToken, linkRepoInput, loadFiles]);
 
-  const handleUnlock = async (passcode: string, isClaim: boolean) => {
-    setIsUnlocking(true);
+  const handleRepoLogin = async (token: string, repoInput?: string) => {
+    setIsConnecting(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/repo-login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({token, repo: repoInput}),
+      });
+      const data = (await res.json()) as {
+        sessionToken?: string;
+        mode?: 'github' | 'local';
+        githubConnected?: boolean;
+        githubUser?: GitHubUser | null;
+        repo?: RepoTarget | null;
+        repos?: RepoTarget[];
+        error?: string;
+      };
+      if (!res.ok || !data.sessionToken) {
+        throw new Error(data.error || 'Could not authenticate repository.');
+      }
+      setSessionToken(data.sessionToken);
+      setSessionMode(data.mode || 'github');
+      setGithubConnected(Boolean(data.githubConnected));
+      setGithubUser(data.githubUser ?? null);
+      setActiveRepo(data.repo ?? null);
+      setRepos(data.repos || (data.repo ? [data.repo] : []));
+      await loadFiles(data.sessionToken);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+    } finally {
+      setIsConnecting(false);
+    }
+  };
+
+  const handleOAuthLogin = async () => {
+    setIsConnecting(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/github/url');
+      const data = (await res.json()) as {url?: string; error?: string};
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'GitHub OAuth is not available.');
+      }
+      const popup = window.open(data.url, 'oauth_popup', 'width=620,height=720');
+      if (!popup) {
+        throw new Error('Popup blocked. Please allow popups and try again.');
+      }
+    } catch (err) {
+      setIsConnecting(false);
+      setAuthError(err instanceof Error ? err.message : 'Failed to start GitHub OAuth.');
+    }
+  };
+
+  const handleLocalUnlock = async (passcode: string, isClaim: boolean) => {
+    setIsConnecting(true);
     setAuthError(null);
     try {
       const endpoint = isClaim ? '/api/auth/claim-passcode' : '/api/auth/unlock';
@@ -225,27 +304,30 @@ export default function App() {
         githubConnected?: boolean;
         githubUser?: GitHubUser | null;
         repo?: RepoTarget | null;
+        repos?: RepoTarget[];
         error?: string;
       };
       if (!res.ok || !data.sessionToken) {
-        throw new Error(data.error || 'Unable to unlock vault.');
+        throw new Error(data.error || 'Unable to unlock local vault.');
       }
       setSessionToken(data.sessionToken);
+      setSessionMode('local');
       setGithubConnected(Boolean(data.githubConnected));
       setGithubUser(data.githubUser ?? null);
       setActiveRepo(data.repo ?? null);
+      setRepos(data.repos || []);
       if (data.repo && !linkRepoInput) {
         setLinkRepoInput(data.repo.fullName);
       }
       await Promise.all([fetchStatus(), loadFiles(data.sessionToken)]);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Failed to open storage.');
+      setAuthError(err instanceof Error ? err.message : 'Failed to open local vault.');
     } finally {
-      setIsUnlocking(false);
+      setIsConnecting(false);
     }
   };
 
-  const handleLockVault = async () => {
+  const handleSignOut = async () => {
     if (sessionToken) {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -255,12 +337,73 @@ export default function App() {
     setSessionToken(null);
     setGithubConnected(false);
     setGithubUser(null);
+    setRepos([]);
+    setActiveRepo(null);
     setFiles([]);
     setCommits([]);
     setVaultPassphrase('');
     setUploadTasks([]);
     setActiveSection('vault');
     void fetchStatus();
+  };
+
+  const handleSelectRepo = async (fullName: string) => {
+    if (!sessionToken || !fullName) return;
+    setFilesError(null);
+    setLoadingFiles(true);
+    try {
+      const res = await fetch('/api/github/select-repo', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({repo: fullName}),
+      });
+      const data = (await res.json()) as {repo?: RepoTarget; error?: string};
+      if (!res.ok || !data.repo) {
+        throw new Error(data.error || 'Could not switch repository.');
+      }
+      setActiveRepo(data.repo);
+      setGithubConnected(true);
+      await loadFiles();
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : 'Repository switch failed.');
+      setLoadingFiles(false);
+    }
+  };
+
+  const handleCreateRepo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sessionToken || !newRepoName.trim()) return;
+    setCreatingRepo(true);
+    setFilesError(null);
+    try {
+      const res = await fetch('/api/github/create-repo', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({
+          name: newRepoName.trim(),
+          private: newRepoPrivate,
+        }),
+      });
+      const data = (await res.json()) as {repo?: RepoTarget; error?: string};
+      if (!res.ok || !data.repo) {
+        throw new Error(data.error || 'Could not create repository.');
+      }
+      setRepos((prev) => [data.repo!, ...prev.filter((r) => r.fullName !== data.repo!.fullName)]);
+      setActiveRepo(data.repo);
+      setGithubConnected(true);
+      setShowNewRepoForm(false);
+      await loadFiles();
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : 'Repository creation failed.');
+    } finally {
+      setCreatingRepo(false);
+    }
   };
 
   const handleLinkGitHub = async (e: React.FormEvent) => {
@@ -284,6 +427,7 @@ export default function App() {
         githubConnected?: boolean;
         githubUser?: GitHubUser | null;
         repo?: RepoTarget | null;
+        repos?: RepoTarget[];
         error?: string;
       };
       if (!res.ok) {
@@ -292,10 +436,10 @@ export default function App() {
       setGithubConnected(Boolean(data.githubConnected));
       setGithubUser(data.githubUser ?? null);
       setActiveRepo(data.repo ?? null);
+      setRepos(data.repos || (data.repo ? [data.repo] : []));
       setLinkTokenInput('');
       setShowGitHubDrawer(false);
 
-      // Automatically push any local-only files in storage/ right away
       await fetch('/api/github/sync', {
         method: 'POST',
         headers: {Authorization: `Bearer ${sessionToken}`},
@@ -306,28 +450,6 @@ export default function App() {
       setLinkError(err instanceof Error ? err.message : 'Failed to link GitHub repository.');
     } finally {
       setLinkingGitHub(false);
-    }
-  };
-
-  const handleOAuthLink = async () => {
-    if (!sessionToken) return;
-    setLinkingGitHub(true);
-    setLinkError(null);
-    try {
-      const res = await fetch('/api/auth/github/url', {
-        headers: {Authorization: `Bearer ${sessionToken}`},
-      });
-      const data = (await res.json()) as {url?: string; error?: string};
-      if (!res.ok || !data.url) {
-        throw new Error(data.error || 'GitHub OAuth is not available.');
-      }
-      const popup = window.open(data.url, 'oauth_popup', 'width=620,height=720');
-      if (!popup) {
-        throw new Error('Popup blocked. Allow popups and try again.');
-      }
-    } catch (err) {
-      setLinkingGitHub(false);
-      setLinkError(err instanceof Error ? err.message : 'OAuth error.');
     }
   };
 
@@ -376,6 +498,11 @@ export default function App() {
 
   const processUploadFiles = async (fileList: FileList | File[]) => {
     if (!sessionToken) return;
+    if (sessionMode === 'github' && !activeRepo) {
+      setUploadNotice('Select or create a GitHub repository first.');
+      return;
+    }
+
     const incoming = Array.from(fileList);
     if (incoming.length === 0) return;
 
@@ -605,6 +732,8 @@ export default function App() {
     return {total: files.length, pdf, encrypted, localOnly, totalBytes};
   }, [files]);
 
+  const canUpload = sessionMode === 'local' || Boolean(activeRepo);
+
   return (
     <div className="min-h-screen flex flex-col bg-zinc-50 text-zinc-950">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
@@ -672,8 +801,9 @@ export default function App() {
             {sessionToken ? (
               <button
                 type="button"
+                disabled={!canUpload}
                 onClick={() => fileInputRef.current?.click()}
-                className="h-10 px-4 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
                 Upload Files
@@ -682,12 +812,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  unlockSectionRef.current?.scrollIntoView({behavior: 'smooth'});
-                  document.getElementById('vault-passcode')?.focus();
+                  loginSectionRef.current?.scrollIntoView({behavior: 'smooth'});
+                  document.getElementById('login-token')?.focus();
                 }}
                 className="h-10 px-4 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {vaultStatus.requiresClaim ? 'Set Passcode' : 'Unlock Storage'}
+                Repo Login
               </button>
             )}
           </div>
@@ -700,47 +830,49 @@ export default function App() {
             <div className="lg:col-span-7 space-y-8">
               <div className="space-y-4">
                 <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-zinc-950 leading-[1.1] text-balance max-w-2xl">
-                  Minimal secure storage for any file up to 30 MB.
+                  Minimal secure storage backed by any GitHub repository.
                 </h1>
                 <p className="text-base text-zinc-600 leading-relaxed max-w-xl">
-                  Upload PDFs, images, archives, code, or any file under 30 MB directly into <span className="font-mono text-sm text-zinc-900">storage/</span> inside this repository, with automatic GitHub commit syncing and optional AES-256-GCM encryption.
+                  Sign in with your own GitHub repository to upload files up to 30 MB, encrypt them in your browser with AES-256-GCM, and commit automatically into <span className="font-mono text-sm text-zinc-900">storage/</span>.
                 </p>
               </div>
 
               <div id="workflow" className="divide-y divide-zinc-200 border-y border-zinc-200">
                 <div className="py-5">
                   <h2 className="text-sm font-semibold text-zinc-950">
-                    01. Any File Type Under 30 MB
+                    01. Connect Any GitHub Repository
                   </h2>
                   <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Every uploaded file is stored immediately under <span className="font-mono text-xs text-zinc-800">storage/</span> in this repository with sanitized filenames and strict path confinement.
+                    Anyone can sign in with their own repository and Personal Access Token (or GitHub OAuth) to keep their uploaded files isolated inside their own repository.
                   </p>
                 </div>
                 <div id="encryption" className="py-5">
                   <h2 className="text-sm font-semibold text-zinc-950">
-                    02. Automatic GitHub Push
+                    02. Any File Under 30 MB
                   </h2>
                   <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    When linked to this repository’s GitHub remote, uploads automatically commit and push straight into <span className="font-mono text-xs text-zinc-800">storage/</span> via the GitHub Contents API.
+                    Drop PDFs, images, audio, video, archives, or code under 30 MB to commit them automatically into <span className="font-mono text-xs text-zinc-800">storage/</span> with inline preview and file renaming.
                   </p>
                 </div>
                 <div className="py-5">
                   <h2 className="text-sm font-semibold text-zinc-950">
-                    03. Client-Side AES-256-GCM &amp; PDF Preview
+                    03. Client-Side AES-256-GCM Encryption
                   </h2>
                   <p className="text-sm text-zinc-600 mt-1 leading-relaxed">
-                    Encrypt files in your browser before upload and preview stored PDFs, images, and text documents inline without leaving decrypted bytes on disk.
+                    Optionally encrypt files in your browser before upload as <span className="font-mono text-xs text-zinc-800">.octostash</span> archives so neither the server nor GitHub sees plaintext bytes.
                   </p>
                 </div>
               </div>
             </div>
 
-            <div ref={unlockSectionRef} className="lg:col-span-5">
+            <div ref={loginSectionRef} className="lg:col-span-5">
               <ConnectPanel
                 status={vaultStatus}
-                isSubmitting={isUnlocking}
+                isSubmitting={isConnecting}
                 error={authError}
-                onUnlock={handleUnlock}
+                onRepoLogin={handleRepoLogin}
+                onOAuthLogin={handleOAuthLogin}
+                onLocalUnlock={handleLocalUnlock}
               />
             </div>
           </div>
@@ -762,62 +894,111 @@ export default function App() {
               ))}
             </div>
 
-            {/* Storage & GitHub Auto-Sync Bar */}
+            {/* Storage & Repo Controls Bar */}
             <section
               aria-label="Repository storage and encryption controls"
               className="bg-white border border-zinc-200 rounded-xl p-4 sm:p-5 space-y-4"
             >
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                 <div className="flex flex-wrap items-center gap-3 min-w-0">
-                  <div className="flex items-center gap-2 text-xs text-zinc-700 min-w-0">
-                    <FolderGit2 className="w-4 h-4 text-zinc-500 shrink-0" aria-hidden="true" />
-                    <span className="font-mono font-semibold text-zinc-950">storage/</span>
-                    <span className="text-zinc-400" aria-hidden="true">
-                      ·
-                    </span>
-                    {githubConnected && activeRepo ? (
-                      <span className="text-emerald-800 font-medium truncate">
-                        Auto-syncing to{' '}
-                        <a
-                          href={activeRepo.htmlUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="font-mono underline underline-offset-2"
+                  {sessionMode === 'github' && githubUser ? (
+                    <>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <img
+                          src={githubUser.avatarUrl}
+                          alt={githubUser.login}
+                          referrerPolicy="no-referrer"
+                          className="w-7 h-7 rounded-full border border-zinc-200 shrink-0"
+                        />
+                        <span className="text-sm font-semibold text-zinc-950 whitespace-nowrap">
+                          @{githubUser.login}
+                        </span>
+                      </div>
+
+                      <span className="text-zinc-300 hidden sm:inline" aria-hidden="true">
+                        /
+                      </span>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <label htmlFor="workspace-repo-select" className="sr-only">
+                          Select GitHub repository
+                        </label>
+                        <select
+                          id="workspace-repo-select"
+                          value={activeRepo?.fullName || ''}
+                          onChange={(e) => void handleSelectRepo(e.target.value)}
+                          className="h-9 pl-3 pr-8 rounded-lg border border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-950 focus:outline-none focus:border-zinc-900 max-w-[260px]"
                         >
-                          {activeRepo.fullName}
-                        </a>{' '}
-                        ({activeRepo.branch})
-                      </span>
-                    ) : activeRepo ? (
-                      <span className="text-zinc-600 truncate">
-                        Repo detected: <span className="font-mono text-zinc-900">{activeRepo.fullName}</span>
-                      </span>
-                    ) : (
-                      <span className="text-zinc-600">Current repository local storage</span>
-                    )}
-                  </div>
+                          {repos.length === 0 ? (
+                            <option value="">No writable repositories found</option>
+                          ) : (
+                            repos.map((r) => (
+                              <option key={r.fullName} value={r.fullName}>
+                                {r.name} ({r.private ? 'Private' : 'Public'})
+                              </option>
+                            ))
+                          )}
+                        </select>
 
-                  {githubConnected && counts.localOnly > 0 && (
-                    <button
-                      type="button"
-                      disabled={syncingAll}
-                      onClick={() => void handleSyncPendingToGitHub()}
-                      className="h-8 px-3 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
-                      {syncingAll ? 'Pushing...' : `Push ${counts.localOnly} to GitHub`}
-                    </button>
-                  )}
+                        <button
+                          type="button"
+                          onClick={() => setShowNewRepoForm((prev) => !prev)}
+                          className="h-9 px-3 rounded-lg border border-zinc-200 text-xs font-medium text-zinc-700 hover:bg-zinc-50 hover:text-zinc-950 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                          New Private Repo
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-2 text-xs text-zinc-700 min-w-0">
+                        <FolderGit2 className="w-4 h-4 text-zinc-500 shrink-0" aria-hidden="true" />
+                        <span className="font-mono font-semibold text-zinc-950">storage/</span>
+                        <span className="text-zinc-400" aria-hidden="true">
+                          ·
+                        </span>
+                        {githubConnected && activeRepo ? (
+                          <span className="text-emerald-800 font-medium truncate">
+                            Auto-syncing to{' '}
+                            <a
+                              href={activeRepo.htmlUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono underline underline-offset-2"
+                            >
+                              {activeRepo.fullName}
+                            </a>{' '}
+                            ({activeRepo.branch})
+                          </span>
+                        ) : (
+                          <span className="text-zinc-600">Host repository local storage</span>
+                        )}
+                      </div>
 
-                  {!githubConnected && (
-                    <button
-                      type="button"
-                      onClick={() => setShowGitHubDrawer((prev) => !prev)}
-                      className="h-8 px-3 rounded-lg border border-zinc-200 text-xs font-medium text-zinc-800 hover:bg-zinc-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
-                      {showGitHubDrawer ? 'Close GitHub Sync' : 'Link GitHub Push'}
-                    </button>
+                      {githubConnected && counts.localOnly > 0 && (
+                        <button
+                          type="button"
+                          disabled={syncingAll}
+                          onClick={() => void handleSyncPendingToGitHub()}
+                          className="h-8 px-3 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                          {syncingAll ? 'Pushing...' : `Push ${counts.localOnly} to GitHub`}
+                        </button>
+                      )}
+
+                      {!githubConnected && (
+                        <button
+                          type="button"
+                          onClick={() => setShowGitHubDrawer((prev) => !prev)}
+                          className="h-8 px-3 rounded-lg border border-zinc-200 text-xs font-medium text-zinc-800 hover:bg-zinc-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                          {showGitHubDrawer ? 'Close GitHub Sync' : 'Link GitHub Push'}
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
 
@@ -858,44 +1039,78 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={handleLockVault}
+                    onClick={handleSignOut}
                     className="h-9 px-3 rounded-lg border border-zinc-200 text-xs font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                    Lock
+                    Sign Out
                   </button>
                 </div>
               </div>
 
-              {/* Inline GitHub Sync Linking Drawer */}
-              {showGitHubDrawer && !githubConnected && (
-                <div className="pt-4 border-t border-zinc-200 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <p className="text-xs text-zinc-600">
-                      Link this repository’s GitHub remote to commit and push every upload to <span className="font-mono text-zinc-800">storage/</span> automatically.
-                    </p>
-                    {vaultStatus.oauthConfigured && (
-                      <button
-                        type="button"
-                        disabled={linkingGitHub}
-                        onClick={() => void handleOAuthLink()}
-                        className="h-8 px-3 rounded-lg border border-zinc-200 text-xs font-medium text-zinc-800 hover:bg-zinc-50 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Authorize via GitHub OAuth
-                      </button>
-                    )}
+              {/* New Private Repo Form (GitHub mode) */}
+              {sessionMode === 'github' && showNewRepoForm && (
+                <form
+                  onSubmit={handleCreateRepo}
+                  className="pt-4 border-t border-zinc-200 flex flex-col sm:flex-row items-stretch sm:items-end gap-3"
+                >
+                  <div className="flex-1">
+                    <label htmlFor="new-repo-name" className="block text-xs font-medium text-zinc-700 mb-1">
+                      New Repository Name
+                    </label>
+                    <input
+                      id="new-repo-name"
+                      type="text"
+                      value={newRepoName}
+                      onChange={(e) => setNewRepoName(e.target.value)}
+                      placeholder="octostash-storage"
+                      required
+                      className="w-full h-9 px-3 rounded-lg border border-zinc-200 bg-zinc-50 font-mono text-xs text-zinc-950 focus:outline-none focus:bg-white focus:border-zinc-900"
+                    />
                   </div>
+                  <label className="h-9 px-3 rounded-lg border border-zinc-200 bg-zinc-50 inline-flex items-center gap-2 text-xs text-zinc-700 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={newRepoPrivate}
+                      onChange={(e) => setNewRepoPrivate(e.target.checked)}
+                      className="rounded border-zinc-300"
+                    />
+                    Private repository
+                  </label>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="submit"
+                      disabled={creatingRepo}
+                      className="h-9 px-4 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      {creatingRepo ? 'Creating...' : 'Create Repository'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowNewRepoForm(false)}
+                      className="h-9 px-3 rounded-lg border border-zinc-200 text-xs text-zinc-600 hover:bg-zinc-50 whitespace-nowrap cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
 
+              {/* Inline GitHub Sync Linking Drawer (Local mode) */}
+              {sessionMode === 'local' && showGitHubDrawer && !githubConnected && (
+                <div className="pt-4 border-t border-zinc-200 space-y-3">
+                  <p className="text-xs text-zinc-600">
+                    Link a GitHub repository to automatically push files from <span className="font-mono text-zinc-800">storage/</span>.
+                  </p>
                   {linkError && (
                     <div role="alert" className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
                       {linkError}
                     </div>
                   )}
-
                   <form onSubmit={handleLinkGitHub} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                     <div className="sm:col-span-5">
                       <label htmlFor="link-repo" className="block text-xs font-medium text-zinc-700 mb-1">
-                        This Repository (owner/repo or URL)
+                        Repository (owner/repo or URL)
                       </label>
                       <input
                         id="link-repo"
@@ -1005,13 +1220,15 @@ export default function App() {
             {activeSection === 'vault' && (
               <>
                 {/* Focal Anchor: Dropzone */}
-                <section aria-label="Upload files and PDFs">
+                <section aria-label="Upload files">
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() => {
+                      if (canUpload) fileInputRef.current?.click();
+                    }}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
+                      if ((e.key === 'Enter' || e.key === ' ') && canUpload) {
                         e.preventDefault();
                         fileInputRef.current?.click();
                       }
@@ -1024,7 +1241,7 @@ export default function App() {
                     onDrop={(e) => {
                       e.preventDefault();
                       setIsDragging(false);
-                      if (e.dataTransfer.files.length > 0) {
+                      if (canUpload && e.dataTransfer.files.length > 0) {
                         void processUploadFiles(e.dataTransfer.files);
                       }
                     }}
@@ -1032,17 +1249,19 @@ export default function App() {
                       isDragging
                         ? 'border-zinc-950 bg-zinc-100'
                         : 'border-zinc-300 bg-white hover:border-zinc-500'
-                    }`}
+                    } ${!canUpload ? 'opacity-60 pointer-events-none' : ''}`}
                   >
                     <Upload className="w-6 h-6 text-zinc-700 mx-auto mb-3" aria-hidden="true" />
                     <p className="text-sm font-semibold text-zinc-950">
-                      Drop any files here (PDFs, images, archives, documents) to store in this repository
+                      {canUpload
+                        ? 'Drop any files here (PDFs, images, archives, documents) to store in your repo'
+                        : 'Select or create a repository above to start uploading'}
                     </p>
                     <p className="text-xs text-zinc-500 mt-1.5 font-mono">
                       storage/{targetSubfolder ? `${targetSubfolder}/` : ''} ·{' '}
-                      {githubConnected && activeRepo
-                        ? `Auto-commits to ${activeRepo.fullName}`
-                        : 'Saved in repo storage/ (link GitHub above to auto-push)'}{' '}
+                      {activeRepo
+                        ? `${activeRepo.fullName} (${activeRepo.branch})`
+                        : 'Local repo storage'}{' '}
                       · {encryptionEnabled ? 'AES-256-GCM Encrypted' : 'Direct'} · Any file under 30 MB
                     </p>
                   </div>
@@ -1088,7 +1307,7 @@ export default function App() {
                                 <span className="text-amber-700 font-medium">Encrypting locally...</span>
                               )}
                               {task.status === 'uploading' && (
-                                <span className="text-amber-700 font-medium">Storing in repo...</span>
+                                <span className="text-amber-700 font-medium">Committing to GitHub...</span>
                               )}
                               {task.status === 'synced' && (
                                 <div className="flex items-center gap-2">
@@ -1208,10 +1427,10 @@ export default function App() {
                         </p>
                         <p className="text-xs text-zinc-500 max-w-sm mx-auto">
                           {files.length === 0
-                            ? 'Drop a PDF or file above to store it directly inside this repository.'
+                            ? 'Drop any file under 30 MB above to commit it directly into storage/.'
                             : 'Clear your search query or switch back to All files.'}
                         </p>
-                        {files.length === 0 && (
+                        {files.length === 0 && canUpload && (
                           <button
                             type="button"
                             onClick={() => fileInputRef.current?.click()}
@@ -1228,7 +1447,7 @@ export default function App() {
                             <tr className="border-b border-zinc-200 bg-zinc-50/70 text-xs font-medium text-zinc-500">
                               <th className="py-2.5 px-4">File</th>
                               <th className="py-2.5 px-4 hidden md:table-cell">Protection</th>
-                              <th className="py-2.5 px-4 hidden sm:table-cell">Sync</th>
+                              <th className="py-2.5 px-4 hidden sm:table-cell">Storage</th>
                               <th className="py-2.5 px-4 text-right">Size</th>
                               <th className="py-2.5 px-4 text-right">Actions</th>
                             </tr>
@@ -1432,7 +1651,7 @@ export default function App() {
                     <p className="text-xs text-zinc-500 mt-0.5">
                       {githubConnected && activeRepo
                         ? `Commits in ${activeRepo.fullName} under storage/`
-                        : 'Link GitHub Push in the Storage Files tab to see remote commits.'}
+                        : 'Connect a GitHub repository to view commit history.'}
                     </p>
                   </div>
                   <button
@@ -1499,7 +1718,7 @@ export default function App() {
                     </h2>
                   </div>
                   <p className="text-xs text-zinc-600 leading-relaxed">
-                    When enabled, files are encrypted in your browser with PBKDF2-SHA256 (250,000 iterations) and a unique 16-byte salt and 12-byte IV per file before being saved to <span className="font-mono text-zinc-800">storage/</span> or pushed to GitHub.
+                    When enabled, files are encrypted in your browser with PBKDF2-SHA256 (250,000 iterations) and a unique 16-byte salt and 12-byte IV per file before being committed to <span className="font-mono text-zinc-800">storage/</span> on GitHub.
                   </p>
                   <div className="space-y-3 pt-2">
                     <label htmlFor="security-passphrase" className="block text-xs font-medium text-zinc-700">
@@ -1538,27 +1757,25 @@ export default function App() {
                 </div>
 
                 <div className="bg-white border border-zinc-200 rounded-xl p-6 space-y-4">
-                  <h2 className="text-sm font-semibold text-zinc-950">Current Repository Safeguards</h2>
+                  <h2 className="text-sm font-semibold text-zinc-950">Session &amp; Storage Safeguards</h2>
                   <ul className="divide-y divide-zinc-200 text-xs text-zinc-600">
                     <li className="py-3">
                       <span className="font-medium text-zinc-900 block">
-                        Strict Storage Directory Confinement
+                        Per-User Isolated Repo Sessions
                       </span>
-                      All reads, uploads, and deletions are normalized and strictly confined inside <span className="font-mono">storage/</span> to block path traversal.
+                      Each GitHub repo login is strictly isolated in server memory and accesses only that user’s authenticated GitHub repositories.
                     </li>
                     <li className="py-3">
                       <span className="font-medium text-zinc-900 block">
-                        Passcode-Gated Sessions &amp; Isolated Tokens
+                        Zero Browser-Persisted Tokens
                       </span>
-                      Vault passcodes use salted <span className="font-mono">scrypt</span> verification on the server, and GitHub tokens stay strictly in server memory.
+                      Session tokens stay in React memory, GitHub access tokens stay on the server, and encryption passphrases never leave your browser.
                     </li>
                     <li className="py-3">
                       <span className="font-medium text-zinc-900 block">
-                        Permanent GitHub Sync via Secrets
+                        30 MB Bound &amp; Path Sanitization
                       </span>
-                      {githubUser
-                        ? `Connected as @${githubUser.login} for this session.`
-                        : 'Set GITHUB_TOKEN, GITHUB_REPO, and VAULT_PASSCODE in Settings → Secrets to persist automatic GitHub sync across restarts.'}
+                      Filenames and paths are strictly validated under <span className="font-mono">storage/</span> and bounded to 30 MB per file.
                     </li>
                   </ul>
                 </div>
@@ -1570,8 +1787,8 @@ export default function App() {
 
       <footer className="border-t border-zinc-200 bg-white">
         <div className="max-w-6xl mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
-          <span>OctoStash — Current repository storage (/storage)</span>
-          <span>Passcode-protected · Web Crypto AES-256-GCM</span>
+          <span>OctoStash — GitHub repository file storage</span>
+          <span>Session-isolated · Web Crypto AES-256-GCM</span>
         </div>
       </footer>
 
